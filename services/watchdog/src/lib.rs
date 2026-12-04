@@ -100,13 +100,12 @@ impl<C: AdmissionCodec> Sessions<C> {
         RpcMethod::call(gateway::kick::<C>(), Send)
             .local_input()
             .local_output(size_of::<gateway::Ack>() as u64);
-    fn prepare(&mut self) -> Result<(), Status> {
-        let gate = self.ctx.resolve_prepared(&self.cfg.gate_alias)?;
+    fn prepare(&mut self, targets: StartupTargets<'_>) -> Result<(), Status> {
+        let gate = targets.get(&self.cfg.gate_alias)?;
         self.ctx
             .check_startup_peer(
                 gate,
                 StartupPeer {
-                    role: gateway::ROLE.into(),
                     send_methods: [
                         Self::BIND.descriptor().wire.key,
                         Self::KICK.descriptor().wire.key,
@@ -132,9 +131,9 @@ impl<C: AdmissionCodec> Sessions<C> {
             })?;
         let token = self.ctx.subscribe(gate)?;
         let admission = match &self.cfg.admission_policy_alias {
-            Some(name) => Admission::Policy(self.ctx.resolve(name)?),
+            Some(name) => Admission::Policy(targets.running(name)?),
             None => Admission::Demo(
-                self.ctx.resolve(
+                targets.running(
                     self.cfg
                         .default_target_alias
                         .as_deref()
@@ -405,8 +404,6 @@ impl<C: AdmissionCodec> ActorService for Sessions<C> {
     const DESCRIPTOR: Descriptor = Descriptor::new(
         "watchdog",
         env!("CARGO_PKG_VERSION"),
-        &[Role::new(watchdog::ROLE, watchdog::REVISION, C::ID)],
-        &[Role::new(gateway::ROLE, gateway::REVISION, C::ID)],
         &[
             Self::OPEN.descriptor(),
             Self::CLOSE.descriptor(),
@@ -456,8 +453,8 @@ impl<C: AdmissionCodec> ActorService for Sessions<C> {
     }
     fn control(&mut self, op: Control<'_>) -> Progress {
         Progress::idle(match op {
-            Control::Prepare => self.prepare().err().unwrap_or(Status::OK),
-            Control::Start if self.gate.is_some() => Status::OK,
+            Control::Prepare(targets) => self.prepare(targets).err().unwrap_or(Status::OK),
+            Control::Start(_) if self.gate.is_some() => Status::OK,
             Control::Event(Event::Timer(h)) => {
                 self.tick(h);
                 Status::OK

@@ -1,7 +1,11 @@
 //! 服务开发接口，依赖协议而不依赖宿主实现。
+mod bootstrap;
+pub use bootstrap::{Bootstrap, StartupSlot, bootstrap_root, run_bootstrap};
 mod service;
+mod startup_input;
 pub use ace_server_abi::{self as abi, Status, native};
-pub use service::{Context, Service, api, export};
+pub use service::{Context, Service, api, create_with_startup_input, export};
+pub use startup_input::StartupInput;
 mod method;
 #[cfg(feature = "codec_ace")]
 pub use ace_codec::AceCodec;
@@ -13,7 +17,11 @@ mod actor;
 mod rpc;
 mod tasks;
 pub use actor::{Actor, ActorService, State};
-pub use rpc::{FromLocal, Incoming, Managed, ManagedBytes, RpcMethod, TypedRpcError};
+pub use rpc::{
+    FromLocal, Incoming, LocalTarget, Managed, ManagedBytes, RpcMethod, TypedCall, TypedRpcError,
+};
 pub use tasks::Handler;
 mod timer;
 pub use timer::Timer;
+mod streams;
+pub use streams::{ManagedListener, ManagedStream};

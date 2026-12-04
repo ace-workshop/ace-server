@@ -12,6 +12,7 @@ workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 ace-net-proto.workspace = true
 ace-server-sdk.workspace = true
 abi_stable.workspace = true
@@ -23,7 +24,6 @@ default = ["codec_ace"]
 codec_ace = ["ace-server-sdk/codec_ace", "ace-example-protocol/codec_ace", "ace-gateway/codec_ace", "ace-watchdog/codec_ace", "ace-cluster/codec_ace"]
 
 [dev-dependencies]
-toml = { version = "1.2", default-features = false, features = ["std", "parse"] }
 ace-gateway = { path = "../../../services/gateway", default-features = false }
 ace-watchdog = { path = "../../../services/watchdog", default-features = false }
 ace-role-gateway = { path = "../../../services/gateway/protocol", default-features = false }

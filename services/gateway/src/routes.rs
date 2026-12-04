@@ -85,12 +85,16 @@ impl<C: RoutingCodec> Routes<C> {
         {
             return Err(Status::PROTOCOL);
         }
+        let mut listeners = Vec::with_capacity(2);
+        for (transport, addr) in [(Transport::Tcp, cfg.tcp), (Transport::Kcp, cfg.kcp)] {
+            listeners.push((transport, ctx.net_listen(transport, &addr.to_string())?));
+        }
         Ok(Self {
             ctx,
             cfg,
             watchdog: None,
             managers: BTreeSet::new(),
-            listeners: vec![],
+            listeners,
             ready: vec![],
             failed: None,
             sessions: BTreeMap::new(),
@@ -101,13 +105,12 @@ impl<C: RoutingCodec> Routes<C> {
     fn log(&self, msg: &str) {
         self.ctx.command(HostOp::Log(0, msg.into()));
     }
-    fn start(&mut self) -> Result<(), Status> {
-        let wd = self.ctx.resolve(&self.cfg.watchdog_alias)?;
+    fn start(&mut self, targets: StartupTargets<'_>) -> Result<(), Status> {
+        let wd = targets.running(&self.cfg.watchdog_alias)?;
         self.ctx
             .check_startup_peer(
                 wd,
                 StartupPeer {
-                    role: watchdog::ROLE.into(),
                     send_methods: [
                         Self::OPEN.descriptor().wire.key,
                         Self::CLOSE.descriptor().wire.key,
@@ -133,14 +136,7 @@ impl<C: RoutingCodec> Routes<C> {
             })?;
         self.watchdog = Some((wd, self.ctx.subscribe(wd)?));
         for alias in &self.cfg.online_aliases {
-            self.managers.insert(self.ctx.resolve(alias)?);
-        }
-        for (t, addr) in [
-            (Transport::Tcp, self.cfg.tcp),
-            (Transport::Kcp, self.cfg.kcp),
-        ] {
-            self.listeners
-                .push((t, self.ctx.net_listen(t, &addr.to_string())?));
+            self.managers.insert(targets.running(alias)?);
         }
         Ok(())
     }
@@ -164,8 +160,8 @@ impl<C: RoutingCodec> Routes<C> {
         use NetEvent::*;
         match op {
             // Busy 的 Closed 留在 host 原槽。单个周期提示即可保证空闲时也重试，不为每次拒绝另排任务。
-            Control::Prepare => self.ctx.event_timer(100, 100).err().unwrap_or(Status::OK),
-            Control::Start => self.start().err().unwrap_or(Status::PENDING),
+            Control::Prepare(_) => self.ctx.event_timer(100, 100).err().unwrap_or(Status::OK),
+            Control::Start(targets) => self.start(targets).err().unwrap_or(Status::PENDING),
             Control::LifecycleEvent(
                 LifecycleAction::Start,
                 Event::Network(ListenReady(h, t, addr)),

@@ -1,4 +1,5 @@
 //! 资源、通知和额度的唯一权威。I/O 任务不调用插件；回调中的关闭/释放与原记录在同一账本裁决。
+pub(super) mod streams;
 pub(super) mod tcp;
 mod udp;
 use super::rpc::WriteInterest;
@@ -16,6 +17,7 @@ pub(super) struct Network {
     slots: BTreeMap<u64, Slot>,
     pub(super) bytes: Arc<Account>,
     pub(super) peer_slots: usize,
+    pub(super) streams: streams::Streams,
 }
 struct Listener {
     owner: u64,
@@ -25,6 +27,13 @@ struct Listener {
     result: Option<Result<SocketAddr, Status>>,
     wake: Arc<Notify>,
     task: Option<JoinHandle<()>>,
+    startup: Option<StartupListen>,
+}
+enum StartupListen {
+    Reserved(SocketAddr),
+    Binding,
+    Ready,
+    Failed(Status),
 }
 struct Slot {
     owner: u64,
@@ -131,6 +140,21 @@ impl Network {
             return Err(Status::DENIED);
         }
         Ok(s)
+    }
+    pub(super) fn startup_listeners_ready(&self, key: u64) -> Result<(), Status> {
+        for l in self.listeners.values().filter(|l| l.owner == key) {
+            match l.startup {
+                Some(StartupListen::Reserved(_) | StartupListen::Binding) => {
+                    return Err(Status::PROTOCOL);
+                }
+                Some(StartupListen::Failed(e)) => return Err(e),
+                Some(StartupListen::Ready) | None => (),
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn reclaimed(&self) -> bool {
+        self.listeners.is_empty() && self.slots.is_empty() && self.streams.reclaimed()
     }
     pub(super) fn resume_accept(&self) {
         for l in self.listeners.values() {
@@ -348,10 +372,11 @@ impl Network {
             }
     }
     pub(super) fn listener_count(&self) -> usize {
-        self.listeners.len()
+        self.listeners.len() + self.streams.listener_quota
     }
     pub(super) fn occupied(&self) -> usize {
         self.peer_slots
+            + self.streams.connection_quota
             + self
                 .slots
                 .values()
@@ -435,7 +460,7 @@ impl Core {
                 if s.closing {
                     return Err(Status::STOPPED);
                 }
-                if phase != Phase::Running && phase.action().is_none() {
+                if !matches!(phase, Phase::Creating | Phase::Running) && phase.action().is_none() {
                     return Err(phase.ending().unwrap_or(Status::NOT_READY));
                 }
                 if endpoint.len() > 128 {
@@ -445,7 +470,7 @@ impl Core {
                     .as_str()
                     .parse::<SocketAddr>()
                     .map_err(|_| Status::PROTOCOL)?;
-                if s.net.listeners.len() + s.peers.listening() >= self.b.net_listeners.get() {
+                if s.net.listener_count() + s.peers.listening() >= self.b.net_listeners.get() {
                     return Err(Status::BUSY);
                 }
                 let mut ids = s.ids;
@@ -455,15 +480,13 @@ impl Core {
                 };
                 s.ids = ids;
                 let wake = Arc::default();
-                let task = match t {
-                    Transport::Tcp => {
-                        self.rt
-                            .spawn(tcp::listen(self.clone(), key, h, addr, Arc::clone(&wake)))
-                    }
-                    Transport::Kcp => {
-                        self.rt
-                            .spawn(udp::listen(self.clone(), key, h, addr, Arc::clone(&wake)))
-                    }
+                let (task, startup) = if phase == Phase::Creating {
+                    (None, Some(StartupListen::Reserved(addr)))
+                } else {
+                    (
+                        Some(self.spawn_listener(key, h, t, addr, Arc::clone(&wake))),
+                        None,
+                    )
                 };
                 s.net.listeners.insert(
                     h.id,
@@ -474,7 +497,8 @@ impl Core {
                         action: phase.action(),
                         result: None,
                         wake,
-                        task: Some(task),
+                        task,
+                        startup,
                     },
                 );
                 return Ok(HostResult {
@@ -498,10 +522,59 @@ impl Core {
         }
         Ok(value(0))
     }
-    fn listen_result(&self, key: u64, h: ResourceHandle, result: Result<SocketAddr, Status>) {
+    fn spawn_listener(
+        self: &Arc<Self>,
+        key: u64,
+        h: ResourceHandle,
+        t: Transport,
+        addr: SocketAddr,
+        wake: Arc<Notify>,
+    ) -> JoinHandle<()> {
+        match t {
+            Transport::Tcp => self.rt.spawn(tcp::listen(self.clone(), key, h, addr, wake)),
+            Transport::Kcp => self.rt.spawn(udp::listen(self.clone(), key, h, addr, wake)),
+        }
+    }
+    pub(super) fn activate_listeners(self: &Arc<Self>, s: &mut State, key: u64) {
+        // 按真正 bind 成功串起 Creating 预留；不会在首条就绪前启动下一条，失败则剩余只回收。
+        if let Some(l) = s
+            .net
+            .listeners
+            .values_mut()
+            .find(|l| l.owner == key && matches!(l.startup, Some(StartupListen::Reserved(_))))
+            && let Some(StartupListen::Reserved(addr)) = l.startup
+        {
+            l.startup = Some(StartupListen::Binding);
+            l.action = Some(LifecycleAction::Start);
+            l.task = Some(self.spawn_listener(key, l.h, l.transport, addr, l.wake.clone()));
+        }
+    }
+    fn listen_result(
+        self: &Arc<Self>,
+        key: u64,
+        h: ResourceHandle,
+        result: Result<SocketAddr, Status>,
+    ) {
         let mut s = lock(&self.state);
-        if let Some(l) = s.net.listeners.get_mut(&h.id) {
+        if let Some(l) = s
+            .net
+            .listeners
+            .get_mut(&h.id)
+            .filter(|l| l.owner == key && l.h == h)
+        {
+            let startup = matches!(l.startup, Some(StartupListen::Binding));
+            if startup {
+                l.startup = Some(match result {
+                    Ok(_) => StartupListen::Ready,
+                    Err(e) => StartupListen::Failed(e),
+                });
+            }
+            let activate = startup && result.is_ok();
             l.result = Some(result);
+            s.due(key, Instant::now());
+            if activate && !s.closing && s.phase(key) == Ok(Phase::Starting) {
+                self.activate_listeners(&mut s, key);
+            }
             s.actors[&key].signal.notify_one();
         }
     }

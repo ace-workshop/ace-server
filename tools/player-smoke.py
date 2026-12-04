@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """独立 release host + 两个独立 CLI。保留本次身份、实际清单、子进程输出，失败不清理证据。"""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import argparse
+import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import select
+import shlex
 import signal
 import socket
 import struct
@@ -19,15 +23,18 @@ from fixed_codec_trace import FixedCodecTrace
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("release", type=Path)
 parser.add_argument("results", type=Path, nargs="?")
-parser.add_argument("--case", choices=("default", "gateway", "watchdog", "policy", "fixed", "fixed-bytes", "assembly", "shutdown"), default="default")
+parser.add_argument("--case", choices=("default", "gateway", "watchdog", "policy", "fixed", "fixed-bytes", "assembly", "shutdown", "api-entry"), default="default")
+parser.add_argument("--old-native-lib", type=Path, help="已核来源及摘要的同平台 ABI2 实库；只用于装载拒绝")
+parser.add_argument("--api-entry-libs", type=Path, help="API 本机夹具库目录（含启用 api-entry 的 player）")
 args = parser.parse_args()
 RELEASE = args.release.resolve()
 WORK = Path(tempfile.mkdtemp(prefix="player.", dir=args.results or RELEASE)).resolve()
 HOST, CLI = RELEASE / "ace-server-host", RELEASE / "ace-test-client"
 # 身份和监听都属于本次试验；不依赖手工部署示例的固定 seed 端口。
-with socket.socket() as seed:
-    seed.bind(("127.0.0.1", 0))
-    DEFAULT = Path("config/server.toml").read_text().replace("44001", str(seed.getsockname()[1]))
+if args.case != "api-entry":
+    with socket.socket() as seed:
+        seed.bind(("127.0.0.1", 0))
+        DEFAULT = Path("config/server.toml").read_text().replace("44001", str(seed.getsockname()[1]))
 HELLO = struct.pack("<IHHI", 1, 0, 16, 1)
 SESSION = 0x0102030405060708
 WAIT = 6
@@ -73,6 +80,7 @@ def host(name, text):
         h = Host(p, log, codec)
         try:
             h.wait("清单实例已发布".encode())
+            assert h.data.count(b"startup bootstrap=") == 1
             gate = rb"actor\[(\d+)\] gate-listen "
             tcp, kcp = [h.wait(gate + t + rb" (127\.0\.0\.1:\d+)\n") for t in (b"Tcp", b"Kcp")]
             assert tcp[1] == kcp[1]
@@ -217,10 +225,22 @@ def business(h, tcp):
 
 
 def policy(text):
-    actions = ''.join(f'  {{ kind = "{action}", alias = "admission" }},\n' for action in ("create", "prepare", "start"))
-    text = text.replace('  { kind = "create", alias = "sessions" }', actions + '  { kind = "create", alias = "sessions" }')
     text = text.replace('default_target_alias = "player"', 'admission_policy_alias = "admission"\nadmission_timeout_ms = 300')
-    return text + '\n[[instances]]\nimplementation="example.player"\nalias="admission"\nconfig="policy"\n'
+    return text + '\n[admission]\nimplementation="example.player"\nmode="policy"\n'
+
+
+def fixture_bootstrap(text):
+    return text.replace('"ace_bootstrap"', '"ace_fixture_bootstrap"')
+
+
+def inspect_defaults():
+    cfg = WORK / "inspect.toml"
+    cfg.write_text(DEFAULT)
+    p = run(HOST, "inspect-manifest", cfg, RELEASE, capture_output=True)
+    (WORK / "inspect.log").write_bytes(p.stdout + p.stderr)
+    assert b"bootstrap=ace_bootstrap" in p.stdout and b"abi=3 frame=1" in p.stdout
+    assert b"startup bootstrap=" not in p.stdout and b"actor[" not in p.stdout
+    assert not (WORK / "identity").exists()
 
 
 def decisions(h, tcp):
@@ -279,18 +299,17 @@ def failed(name, text, status):
 
 def startup_peers():
     def subscribe_to(text, alias):
-        return text.replace('prepare_dependencies = ["gate"]', f'prepare_dependencies = ["{alias}"]').replace('gate_alias = "gate"', f'gate_alias = "{alias}"')
+        return text.replace('gate_alias = "gate"', f'gate_alias = "{alias}"')
 
     log = failed("gate-to-player", DEFAULT.replace('watchdog_alias = "sessions"', 'watchdog_alias = "player"'), 2)
     assert b"gate-watchdog-check failed" in log and b"gate-listen" not in log
     log = failed("watchdog-to-player", subscribe_to(DEFAULT, "player"), 2)
     assert b"watchdog-gate-check failed" in log and b"watchdog-prepared" not in log and b"gate-listen" not in log
 
-    # 两个真实的同角色实例。Watchdog 已成功订阅另一个 Gate，但要开监听的是原 Gate。
-    other = next(block for block in DEFAULT.split('[[instances]]') if 'implementation = "gateway"' in block)
-    text = subscribe_to(DEFAULT, "annex") + '\n[[instances]]' + other.replace('alias = "gate"', 'alias = "annex"')
-    text = text.replace('actions = [', 'actions = [\n  { kind = "create", alias = "annex" },').replace(
-        '{ kind = "start", alias = "gate" },', '{ kind = "start", alias = "gate" },\n  { kind = "prepare", alias = "annex" }, { kind = "start", alias = "annex" },')
+    # Watchdog 确实订阅另一个同实现 Gate；原 Gate 仍不能得到武装许可。
+    other = DEFAULT.split('[gateway]', 1)[1].split('[watchdog]', 1)[0]
+    other = other.replace('alias = "gate"', 'implementation = "gateway"')
+    text = fixture_bootstrap(subscribe_to(DEFAULT, "annex")) + '\n[annex]' + other
     log = failed("watchdog-subscribed-other-gate", text, 4)
     prepared = re.search(rb'actor\[(\d+)\] watchdog-prepared gate=(\d+)', log)
     refused = re.search(rb'actor\[(\d+)\] gate-watchdog-check failed target=(\d+) status=4', log)
@@ -302,20 +321,18 @@ def manifest_gate():
     lib = WORK / "lib"
     lib.mkdir()
     ext = "dylib" if sys.platform == "darwin" else "so"
-    for name in ("ace_service_gateway", "ace_service_watchdog", "ace_service_cluster", "ace_fixture_player", "runtime_echo"):
+    for name in ("ace_fixture_bootstrap", "ace_bootstrap", "ace_service_gateway", "ace_service_watchdog", "ace_service_cluster", "ace_fixture_player", "runtime_echo"):
         file = f"lib{name}.{ext}"
         (lib / file).symlink_to((RELEASE / "examples" if name == "runtime_echo" else RELEASE) / file)
-    text = DEFAULT.replace('"ace_fixture_player"]', '"ace_fixture_player", "runtime_echo"]').replace(
-        '{ kind = "start", alias = "gate" },', '{ kind = "start", alias = "gate" },\n' +
-        ''.join(f'  {{ kind = "{op}", alias = "last" }},\n' for op in ("create", "prepare", "start")))
+    text = fixture_bootstrap(DEFAULT).replace('"ace_fixture_player"]', '"ace_fixture_player", "runtime_echo"]')
     text = text.replace('[budgets]', '[budgets]\ntimeout_ms = 1800').replace('gate_alias = "gate"', 'gate_alias = "gate"\nadmission_timeout_ms = 1000')
-    text += '\n[[instances]]\nimplementation="test.echo"\nalias="last"\nconfig="never-ready"\n'
+    text += '\n[last]\nimplementation="test.echo"\nmode="never-ready"\n'
     cmd, log = provision("manifest-not-ready", text, lib)
     with log.open("wb", buffering=0) as output, subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
         h = Host(p, output)
         try:
             # 最后一个实例已 create：此刻 Watchdog 与 Gate 都已 Start、两个 listener 都已绑定。
-            h.wait(rb"actor\[\d+\] create\n")
+            h.wait(rb"actor\[\d+\] prepare-pending\n")
             tcp, kcp = [h.wait(rb"gate-listen " + t + rb" 127\.0\.0\.1:(\d+)\n")[1] for t in (b"Tcp", b"Kcp")]
             with socket.create_connection(("127.0.0.1", int(tcp)), timeout=WAIT) as s, socket.socket(type=socket.SOCK_DGRAM) as u:
                 s.sendall(HELLO)
@@ -353,13 +370,12 @@ def shutdown_suite():
     lib = WORK / "lib"
     lib.mkdir()
     ext = "dylib" if sys.platform == "darwin" else "so"
-    for name in ("runtime_echo", "ace_service_gateway", "ace_service_watchdog", "ace_service_cluster", "ace_fixture_player"):
+    for name in ("runtime_echo", "ace_bootstrap", "ace_fixture_bootstrap", "ace_service_gateway", "ace_service_watchdog", "ace_service_cluster", "ace_fixture_player"):
         f = "lib" + name + "." + ext
         (lib / f).symlink_to((RELEASE / "examples" if name == "runtime_echo" else RELEASE) / f)
-    cfg = explicit_policy(DEFAULT).replace('"sessions"', '"logins"').replace('"ace_fixture_player"]', '"ace_fixture_player", "runtime_echo"]').replace(
-        'actions = [', 'actions = [\n' + ''.join(f'  {{ kind = "{op}", alias = "observer" }},\n' for op in ("create", "prepare", "start"))).replace(
-        'first = ["gate"]', 'first = ["gate", "observer"]').replace('config = "echo"', 'manage = ["example.player"]\nconfig = "echo"')
-    cfg += '\n[[instances]]\nimplementation="test.echo"\nalias="observer"\nconfig="pause-cancel"\n'
+    cfg = fixture_bootstrap(explicit_policy(DEFAULT)).replace('"sessions"', '"logins"')
+    cfg = cfg.replace('"ace_fixture_player"]', '"ace_fixture_player", "runtime_echo"]').replace('first = ["gate"]', 'first = ["gate", "observer"]')
+    cfg += '\n[observer]\nimplementation="test.echo"\nmode="pause-cancel"\n'
     cfg = cfg.replace("admission_timeout_ms = 300", "admission_timeout_ms = 3000")
     with signal_host("signal-active", cfg, lib) as h:
         h.wait("清单实例已发布".encode())
@@ -396,6 +412,9 @@ def shutdown_suite():
     assert names == [b"gate", b"observer", b"created-player", b"admission", b"player", b"logins", b"members"], names
     assert trace.count(b"player-stop-task-dropped") == trace.count(b"watchdog-gate-gone") == 1
     assert sorted(re.findall(rb"gate-cleanup conn=(\d+:\d+) release=0\n", trace)) == sorted((tcp_id, kcp_id))
+    assert max(trace.index(b"gate-listen " + t) for t in (b"Tcp", b"Kcp")) < trace.index("清单实例已发布".encode())
+    cleanups = list(re.finditer(rb"gate-cleanup conn=", trace))
+    assert all(trace.index(b'shutdown stop alias="gate"') < item.start() < trace.index(b'shutdown gone alias="gate"') for item in cleanups)
     assert trace.index(b"watchdog-gate-gone") < trace.index(b'shutdown stop alias="logins"')
     assert b"player-stop-resumed" not in trace and b"runtime=closed pending=0 actors=0 forced=false" in trace
     print(f"SIGTERM pid={h.child.pid} active+pending: closed TCP/KCP, dropped once, aliases={names}, exit=0 seconds={elapsed:.3f}", flush=True)
@@ -417,12 +436,11 @@ def shutdown_suite():
     # Prepare 不依赖 stdin，硬期限也不能依赖这唯一一个被 native 占住的 worker。
     for name, mode, grace, hard, expected in [("pending", "never-ready", 1500, 3000, 0), ("fault", "pause-prepare", 90, 2500, 1), ("hard", "pause-prepare", 60, 220, -signal.SIGABRT), ("cumulative", "pause-cancel", 1000, 3000, 1)]:
         aliases = ("boot", "second") if name == "cumulative" else ("boot",)
-        actions = ','.join(f'{{kind="{op}",alias="{alias}"}}' for alias in aliases for op in ("create", "prepare", "start"))
         cfg = f'''revision=1
 node=1
 sequence_block=4
-libraries=["runtime_echo"]
-actions=[{actions}]
+libraries=["ace_fixture_bootstrap","runtime_echo"]
+bootstrap="ace_fixture_bootstrap"
 [shutdown]
 first=["boot"]
 cancel_after_ms={grace}
@@ -433,7 +451,7 @@ mailbox_entries=4
 task_slots=2
 polls_per_turn=1
 payload_bytes=8192
-''' + ''.join(f'[[instances]]\nimplementation="test.echo"\nalias="{alias}"\nconfig="{mode}"\n' for alias in aliases)
+''' + ''.join(f'[{alias}]\nimplementation="test.echo"\nmode="{mode}"\n' for alias in aliases)
         with signal_host("signal-"+name, cfg, lib) as h:
             h.wait("清单实例已发布".encode() if name == "cumulative" else rb"native-prepare\n" if mode == "pause-prepare" else rb"prepare-pending\n")
             begin = time.monotonic()
@@ -463,6 +481,7 @@ payload_bytes=8192
 
 def default_suite():
     print(f"player smoke: work={WORK}", flush=True)
+    inspect_defaults()
     stopping = None
     try:
         with host("default", DEFAULT) as (h, tcp, kcp):
@@ -476,7 +495,9 @@ def default_suite():
             conn = h.wait(rb"gate-bound conn=(\d+:\d+)", start)[1]
         assert stopping.recv(1) == b"" and h.data.count(b"gate-cleanup conn=" + conn + b" release=0\n") == 1
         assert b"watchdog-gate-gone" in h.data[start:]
-        print("正常停止：带活跃绑定的 Gate 只经专用 Cleanup 归还；Watchdog 收到 ResourceGone", flush=True)
+        names = re.findall(rb'^shutdown gone alias="([^"\n]+)"', h.data, re.M)
+        assert names == [b"gate", b"player", b"sessions", b"members"], names
+        print(f"正常停止：带活跃绑定的 Gate 只经专用 Cleanup 归还；Watchdog 收到 ResourceGone；原槽别名={names}", flush=True)
     finally:
         if stopping is not None:
             stopping.close()
@@ -485,22 +506,39 @@ def default_suite():
     startup_peers()
     with socket.socket(type=socket.SOCK_DGRAM) as occupied:
         occupied.bind(("127.0.0.1", 0))
-        failed("second-listen-failed", DEFAULT.replace('kcp = "127.0.0.1:0"', f'kcp = "127.0.0.1:{occupied.getsockname()[1]}"'), 11)
-    # 用现有 Cluster 的 leave_with 先占据 Gate 唯一的终态订阅槽。Watchdog 必须在 Prepare 拒绝。
-    first = '{ kind = "create", alias = "gate" },'
-    saturated = DEFAULT.replace(first, "").replace('actions = [', 'actions = [\n  ' + first)
-    saturated = saturated.replace('[budgets]', '[budgets]\ncontrol_slots = 1').replace('role = "cluster"', 'role = "cluster"\nprepare_dependencies = ["gate"]').replace('seed = 1', 'leave_with = "gate"\nseed = 1')
-    failed("watchdog-subscription-full", saturated, 1)
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            tcp = unused.getsockname()[1]
+        text = DEFAULT.replace('tcp = "127.0.0.1:0"', f'tcp = "127.0.0.1:{tcp}"')
+        text = text.replace('kcp = "127.0.0.1:0"', f'kcp = "127.0.0.1:{occupied.getsockname()[1]}"')
+        log = failed("second-listen-failed", text, 11)
+        ready = f"gate-listen Tcp 127.0.0.1:{tcp}\n".encode()
+        closed = b"shutdown runtime=closed pending=0 actors=0 forced=false listeners=0"
+        # 失败的 Gate driver 可能已归还原槽；不要求 shutdown 再向它发一次 stop。
+        assert ready in log and closed in log and log.index(ready) < log.index(closed)
+        assert b"gate-listen Kcp" not in log
+        with socket.socket() as recovered:
+            recovered.bind(("127.0.0.1", tcp))
+            recovered.listen(1)
+        print(f"second-listen-failed: real TCP bind {tcp}, KCP collision, same TCP rebound and zero listeners", flush=True)
+    # Cluster 在 Gate 还为 Created 时用同一个精确订阅占原容量。
+    saturated = fixture_bootstrap(DEFAULT).replace('[gateway]', '[subscription-gate]\nimplementation = "gateway"')
+    saturated = saturated.replace('[budgets]', '[budgets]\ncontrol_slots = 1').replace('seed = 1', 'leave_with = "gate"\nseed = 1')
+    log = failed("watchdog-subscription-full", saturated, 1)
+    assert b"gate-listen" not in log and b"watchdog-prepared" not in log
     manifest_gate()
 
 
-def select_role(text, role, library, implementation):
-    return text.replace(f'"ace_service_{role}"', f'"{library}"').replace(f'implementation = "{role}"', f'implementation = "{implementation}"')
+def select_role(text, role, library, implementation=None):
+    text = text.replace(f'"ace_service_{role}"', f'"{library}"')
+    if implementation is not None:
+        text = text.replace(f'[{role}]\n', f'[{role}]\nimplementation = "{implementation}"\n')
+    return text
 
 
 def explicit_policy(text):
     # 保留 demo 的合法目标；策略装配失败绝不能靠缺目标来碰巧关闭。
-    return policy(text).replace('admission_policy_alias =', 'default_target_alias = "player"\nadmission_policy_alias =').replace('config="policy"', 'config="explicit-policy"')
+    return policy(text).replace('admission_policy_alias =', 'default_target_alias = "player"\nadmission_policy_alias =').replace('mode="policy"', 'mode="explicit-policy"')
 
 
 def policy_failures(h, endpoints, outcomes):
@@ -554,6 +592,7 @@ def fixed_decode_errors(h, tcp):
         peer.sendall(sample("admission", "demo") + good)
         response(peer, good)
         h.wait(rb"gate-response conn=\d+:\d+ session=" + str(SESSION).encode() + b" status=0\n", initial)
+        player = h.wait(rb"actor\[(\d+)\] player-echo gate=\d+\n", initial)[1]
         for index, (body, error) in enumerate(((good[116:120], "Invalid"), (packed[116:], "Limit")), 51):
             req = request(good, index)
             req[116:] = body
@@ -563,14 +602,16 @@ def fixed_decode_errors(h, tcp):
             reply_at = len(h.codec.entries("ace_example_protocol::EchoReply"))
             peer.sendall(req)
             response(peer, req, status=2)
-            h.wait(f"方法 1026 编解码失败：{error}".encode(), start)
+            diagnostic = re.escape(f"方法 1026 编解码失败：{error}".encode())
+            h.wait(diagnostic + b"\n", start)
             h.wait(rb"gate-response conn=\d+:\d+ session=" + str(index).encode() + b" status=2\n", start)
+            assert len(re.findall(rb"(?m)^actor\[" + player + rb"\] Warn " + diagnostic + b"\n", h.data[start:])) == 1, (error, h.log.name)
             assert h.codec.entries("ace_example_protocol::Echo")[echo_at:] == b"D"
             assert h.codec.entries("ace_example_protocol::EchoReply")[reply_at:] == b""
             assert b"player-echo" not in h.data[start:]
         peer.sendall(good)
         response(peer, good)
-    print("固定 codec 实库：缺字段 Invalid、已知 packed body 超固定字段预算 Limit；两次均无体 Protocol、未进入业务。随后合法请求成功", flush=True)
+    print("固定 codec 实库：缺字段 Invalid、已知 packed body 超固定字段预算 Limit；可信目标各一条 Warn，均无体 Protocol、未进入业务。随后合法请求成功", flush=True)
 
 
 def fixed_counts(h, bytes_bind):
@@ -587,15 +628,127 @@ def fixed_counts(h, bytes_bind):
         print(f"{dto}: fixed host-side encode/decode={counts[0]}/{counts[1]} bytes[0:{len(entries)}]={entries!r}", flush=True)
 
 
+def incompatible_table(work, release):
+    # 使用原有的错表版本夹具，不构造或调用错签名。两种要求都必须在任何实例启动前失败。
+    host = release / "ace-server-host"
+    cfg, ids = work / "bad-table.toml", work / "bad-table-identity"
+    cfg.write_text('''revision=1
+node=1
+sequence_block=4
+libraries=["ace_fixture_bootstrap","ace_fixture_policy"]
+bootstrap="ace_fixture_bootstrap"
+budgets={mailbox_entries=4,payload_bytes=8192,task_slots=2,polls_per_turn=1}
+[policy]
+implementation="test.policy"
+''')
+    subprocess.run([host, "provision-new", "1", ids], check=True, timeout=5)
+    for selected in (False, True):
+        path = work / f"bad-table-{int(selected)}"
+        command = [host, "run-manifest", cfg, release, ids, "--startup-table", path]
+        with ExitStack() as f:
+            fds = ()
+            if selected:
+                r, w = os.pipe()
+                f.enter_context(os.fdopen(r, "rb"))
+                f.enter_context(os.fdopen(w, "wb"))
+                os.set_blocking(r, False)
+                command.append(f"policy={r}")
+                fds = (r,)
+            p = subprocess.run(command, pass_fds=fds, env=dict(os.environ, ACE_FIXTURE_WRONG_VERSION="1"),
+                               capture_output=True, text=True, timeout=5)
+        assert p.returncode != 0 and not path.exists() and "版本、表长或可迁移串行声明不匹配" in p.stderr, p
+        print(f"incompatible ordinary table: selected={selected} exit={p.returncode}, no publication", flush=True)
+
+
+def incompatible_native(old):
+    if old is None:
+        print("旧库／新旧混装：未提供经核的同平台 ABI2 实库，不作已验结论", flush=True)
+        return
+    old = old.resolve(strict=True)
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    assert old.suffix == "." + ext
+    root = WORK / "mixed-libs"
+    root.mkdir()
+    (root / f"libabi2.{ext}").symlink_to(old)
+    for name in ("ace_bootstrap", "ace_service_gateway", "ace_service_watchdog", "ace_service_cluster", "ace_fixture_player"):
+        lib = f"lib{name}.{ext}"
+        (root / lib).symlink_to(RELEASE / lib)
+    print(f"old native sha256={hashlib.sha256(old.read_bytes()).hexdigest()} file={old}", flush=True)
+    first = 'revision=1\nnode=1\nsequence_block=256\nlibraries=["abi2"]\nbootstrap="abi2"\nbudgets={mailbox_entries=4,payload_bytes=8192,task_slots=2,polls_per_turn=1}\n'
+    mixed = DEFAULT.replace('"ace_fixture_player"]', '"ace_fixture_player", "abi2"]')
+    for name, text in (("old-native", first), ("mixed-native", mixed)):
+        cmd, log = provision(name, text, root)
+        ids = Path(cmd[4])
+        before = {p.name: p.read_bytes() for p in ids.iterdir() if p.is_file()}
+        table = WORK / f"{name}.startup"
+        for mode, command in (("inspect", [HOST, "inspect-manifest", cmd[2], root]), ("run", [*cmd, "--startup-table", table])):
+            proc = subprocess.run(command, input=b"", capture_output=True, timeout=WAIT)
+            out = proc.stdout + proc.stderr
+            log.with_name(mode + ".log").write_bytes(out)
+            assert proc.returncode > 0 and b"AbiInstability" in out and b"ServiceModule" in out, (mode, out)
+            assert b"startup bootstrap=" not in out and b"actor[" not in out and not table.exists()
+            assert {p.name: p.read_bytes() for p in ids.iterdir() if p.is_file()} == before
+            print(f"{name}: {mode} exit={proc.returncode}, rejected at root layout; no identity change, entry, or table", flush=True)
+
+
+def manifest_load_rejections(text):
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    libraries = json.loads(next(line.split("=", 1)[1] for line in text.splitlines() if line.partition("=")[0].strip() == "libraries"))
+    paths = [RELEASE / f"lib{name}.{ext}" for name in libraries]
+    assert all(path.is_file() for path in paths), paths
+    missing = "ace_missing_fixture_player"
+    absent = RELEASE / f"lib{missing}.{ext}"
+    assert not os.path.lexists(absent), absent
+    player_lib, player_table = '"ace_fixture_player"', '["example.player"]\n'
+    assert "ace_fixture_player" in libraries and text.count(player_lib) == text.count(player_table) == 1
+    path_error = f'Path({json.dumps(str(absent), ensure_ascii=False)}, Os {{ code: {errno.ENOENT}, kind: NotFound,'
+    implementation_error = 'Invalid("选定服务的实现未装载")'
+    cases = (
+        ("missing-library", text.replace(player_lib, f'"{missing}"', 1), path_error, f"Config(Library({path_error}"),
+        ("unknown-implementation", text.replace(player_table, player_table + 'implementation = "example.unloaded-assembly"\n', 1),
+         implementation_error, f"Config({implementation_error})"),
+    )
+    for name, config, inspect_error, run_error in cases:
+        d = WORK / name
+        d.mkdir(mode=0o700)
+        # 不能部署的装载反例保留专名，不进入 role-smoke 的 node.toml 部署清册。
+        cfg, ids, table = d / f"{name}.toml", d / "identity", d / "startup"
+        cfg.write_text(config)
+        provision_command = [HOST, "provision-new", "1", ids]
+        print(f"{name}: provision command={shlex.join(map(str, provision_command))}", flush=True)
+        run(*provision_command)
+        files = sorted(ids.iterdir())
+        assert files and all(p.is_file() and not p.is_symlink() for p in files), ids
+        before = {p: p.read_bytes() for p in files}
+        assert not os.path.lexists(table), table
+        hashes = " ".join(f"{p.name}={hashlib.sha256(b).hexdigest()}" for p, b in before.items())
+        print(f"{name}: provisioned identity {ids}: {hashes}; new table path={table}", flush=True)
+        for mode, command, expected in (
+            ("inspect", [HOST, "inspect-manifest", cfg, RELEASE], inspect_error),
+            ("run", [HOST, "run-manifest", cfg, RELEASE, ids, "--startup-table", table], run_error),
+        ):
+            log = d / f"{mode}.log"
+            print(f"{name}: {mode} command={shlex.join(map(str, command))}", flush=True)
+            with log.open("wb") as raw:
+                proc = subprocess.run(command, input=b"", stdout=raw, stderr=subprocess.STDOUT, timeout=WAIT)
+            output = log.read_bytes()
+            print(f"{name}: {mode} exit={proc.returncode} log={log}", flush=True)
+            assert proc.returncode == 1 and any(line.startswith(f"Error: {expected}".encode()) for line in output.splitlines()), (mode, output)
+            assert all(mark not in output for mark in (b"startup bootstrap=", b"actor[", b"gate-listen", "清单实例已发布".encode())), output
+            assert sorted(ids.iterdir()) == files and all(p.is_file() and not p.is_symlink() and p.read_bytes() == b for p, b in before.items()), ids
+            assert not os.path.lexists(table), table
+            print(f"{name}: {mode} rejected before bootstrap/create/listen/publication; identity set/bytes unchanged, no startup-table", flush=True)
+
+
 def incompatible(text):
-    for drift in ("role", "options", "request", "response", "codec"):
+    for drift in ("options", "request", "response", "codec"):
         if drift == "codec":
-            cfg = select_role(text, "gateway", "fixed_gateway", "gateway")
+            cfg = select_role(text, "gateway", "fixed_gateway")
         else:
             cfg = select_role(text, "watchdog", "incompatible_watchdog", "example.candidate")
         cmd, log = provision("incompatible-" + drift, cfg)
         env = dict(os.environ, ACE_FIXTURE_CANDIDATE=drift)
-        expected = ("所需角色、修订或 codec 不匹配" if drift == "role" else "同方法键 wire 声明冲突").encode()
+        expected = "同方法键 wire 声明冲突".encode()
         for action, command in [("inspect", [HOST, "inspect-manifest", cmd[2], cmd[3]]), ("run", cmd)]:
             p = subprocess.run(command, input=b"", capture_output=True, env=env, timeout=WAIT)
             output = p.stdout + p.stderr
@@ -605,12 +758,18 @@ def incompatible(text):
 
 
 def main():
+    if args.case == "api-entry":
+        from api_entry_smoke import api_entry
+        return api_entry(WORK, HOST, (args.api_entry_libs or RELEASE).resolve(), Host, WAIT)
     if args.case == "shutdown":
         return shutdown_suite()
     if args.case == "default":
         return default_suite()
     print(f"{args.case}: work={WORK}", flush=True)
     if args.case == "assembly":
+        incompatible_table(WORK, RELEASE)
+        incompatible_native(args.old_native_lib)
+        manifest_load_rejections(DEFAULT)
         startup_peers()
         return incompatible(DEFAULT)
     if args.case == "gateway":
@@ -632,10 +791,11 @@ def main():
         return
     cfg = DEFAULT
     if args.case.startswith("fixed"):
-        for role in ("gateway", "watchdog", "cluster"):
-            cfg = select_role(cfg, role, "fixed_" + role, role)
+        roles = ("gateway", "cluster") if args.case == "fixed-bytes" else ("gateway", "watchdog", "cluster")
+        for role in roles:
+            cfg = select_role(cfg, role, "fixed_" + role)
     if args.case in ("watchdog", "fixed-bytes"):
-        cfg = cfg.replace('"fixed_watchdog"' if args.case == "fixed-bytes" else '"ace_service_watchdog"', '"policy_watchdog"').replace('implementation = "watchdog"', 'implementation = "example.policy-watchdog"')
+        cfg = select_role(cfg, "watchdog", "policy_watchdog", "example.policy-watchdog")
         if args.case == "watchdog":
             assert b"policy-watchdog requires admission_policy_alias" in failed("no-external-policy", cfg, 9)
     if args.case != "fixed":

@@ -2,12 +2,8 @@
 revision = 1
 node = 1
 sequence_block = 4
-libraries = ["ace_fixture_policy"]
-actions = [
-  { kind = "create", alias = "owner" }, { kind = "prepare", alias = "owner" },
-  { kind = "start", alias = "owner" }, { kind = "create", alias = "other" },
-  { kind = "prepare", alias = "other" }, { kind = "start", alias = "other" },
-]
+libraries = ["ace_fixture_bootstrap", "ace_fixture_policy"]
+bootstrap = "ace_fixture_bootstrap"
 [budgets]
 workers = 2
 instances = 2
@@ -21,11 +17,9 @@ net_connections = 3
 net_buffer_bytes = 2700000
 net_frame_bytes = 149352
 net_idle_ms = 1500
-[[instances]]
+[owner]
 implementation = "test.policy"
-alias = "owner"
-config = "network"
-[[instances]]
+mode = "network"
+[other]
 implementation = "test.policy"
-alias = "other"
-config = "network"
+mode = "network"

@@ -12,7 +12,7 @@ workspace = true
 ace-server-abi = { workspace = true, features = ["native"] }
 abi_stable.workspace = true
 serde = { version = "1", features = ["derive"] }
-toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde", "display"] }
 sha2 = "0.10.9"
 tempfile = "3"
 ace-net-proto.workspace = true

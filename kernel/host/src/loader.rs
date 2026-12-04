@@ -1,15 +1,18 @@
 //! 启动时一次性装载可信实现。这里没有运行中加载或卸载接口。
 use crate::config::IngressGrants;
 use abi_stable::{
-    library::{LibraryError, lib_header_from_path},
+    library::{LibraryError, RawLibrary, abi_header_from_raw_library, lib_header_from_raw_library},
     std_types::{ROption::RNone, RSlice},
 };
 use ace_net_proto::ServiceAddress;
 use ace_server_abi::{ABI_VERSION, FRAME_REV, Status, native::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{CStr, OsStr, OsString, c_void},
     fmt,
+    fs::File,
     num::{NonZeroU32, NonZeroU64},
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, Ordering},
@@ -18,7 +21,6 @@ use std::{
 static STARTED: AtomicBool = AtomicBool::new(false);
 const MAX_LIBS: usize = 128;
 const MAX_METHODS: usize = 4096;
-const MAX_ROLES: usize = 32;
 /// 静态装载、布局或声明冲突；实例回调错误独立返回 Status。
 #[derive(Debug)]
 pub enum LoadError {
@@ -65,18 +67,8 @@ fn validate(api: &ServiceApi) -> Result<(), LoadError> {
     if !valid_name(d.implementation.as_str())
         || d.build_id.len() > 256
         || d.methods.len() > MAX_METHODS
-        || d.roles.len() > MAX_ROLES
-        || d.requires.len() > MAX_ROLES
     {
         return Err(LoadError::Contract("描述表名称或数量不合法"));
-    }
-    for roles in [d.roles, d.requires] {
-        let mut seen = BTreeSet::new();
-        for r in roles.as_slice() {
-            if !valid_name(r.name.as_str()) || r.revision == 0 || !seen.insert(r.name.as_str()) {
-                return Err(LoadError::Contract("角色声明无效或重复"));
-            }
-        }
     }
     let mut keys = BTreeSet::new();
     for m in d.methods.as_slice() {
@@ -96,7 +88,7 @@ fn validate(api: &ServiceApi) -> Result<(), LoadError> {
     }
     Ok(())
 }
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -129,14 +121,24 @@ pub(crate) fn check_peer_method(
     Ok(())
 }
 /// 仅暴露已装载条目的实现注册表，实例销毁不卸载库。
-pub struct Implementations(BTreeMap<&'static str, &'static ServiceApi>);
+pub struct Implementations {
+    services: BTreeMap<&'static str, Loaded>,
+    bootstraps: BTreeMap<OsString, &'static BootstrapEntry>,
+}
+struct Loaded {
+    library: &'static RawLibrary,
+    path: PathBuf,
+    image: usize,
+    api: &'static ServiceApi,
+}
 impl Implementations {
     /// 一次装载指定的有限个文件。上游用 libloading 打开，并为静态 vtable/layout
     /// 保留库映射至进程退出；每个文件用自己的 LibHeader，不能按同一 root 类型缓存首库。
     ///
     /// # Safety
     /// 路径必须属于受信启动配置且内容不可由不可信方替换。库的静态初始化器、
-    /// 导出表、状态指针、独占/Send/析构约束必须符合 SDK 契约；布局检查不是沙箱。
+    /// 导出表、状态指针、独占/Send/析构约束必须符合 SDK 契约。库及其依赖若提供约定 v1 符号，
+    /// 必须按共享类型 `StartupInputCreateV1` 编译；布局检查与映像归属均非机器码签名验证或沙箱。
     ///
     /// # Errors
     /// 重复启动、超限、缺少布局、版本不符、重名或方法冲突都会拒绝整次启动。
@@ -147,7 +149,8 @@ impl Implementations {
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(LoadError::AlreadyStarted);
         }
-        let mut registry = BTreeMap::new();
+        let mut services = BTreeMap::new();
+        let mut bootstraps = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut methods = BTreeMap::new();
         for p in paths {
@@ -157,67 +160,72 @@ impl Implementations {
             if !seen.insert(path.clone()) {
                 return Err(LoadError::Contract("重复库路径"));
             }
-            let api = load(&path)?;
-            validate(api)?;
-            for m in api.descriptor.methods.as_slice() {
-                if methods
-                    .insert(m.wire.key, m.wire)
-                    .is_some_and(|prev| prev != m.wire)
+            let (library, image, root) = load(&path)?;
+            if root.abi_version() != ABI_VERSION {
+                return Err(LoadError::Contract("native 普通根版本不匹配"));
+            }
+            let service = root.service().into_option();
+            let bootstrap = root.bootstrap().into_option();
+            if service.is_none() && bootstrap.is_none() {
+                return Err(LoadError::Contract("库未提供服务表或启动入口"));
+            }
+            if let Some(entry) = bootstrap {
+                if image_base(ptr::from_ref(entry).cast(), &path) != Some(image)
+                    || image_base(entry.run as *const c_void, &path) != Some(image)
                 {
-                    return Err(LoadError::Contract("同方法键 wire 声明冲突"));
+                    return Err(LoadError::Contract("启动入口与普通根不在同一映像"));
+                }
+                let file = p
+                    .file_name()
+                    .ok_or(LoadError::Contract("启动入口文件名无效"))?;
+                if bootstraps.insert(file.to_owned(), entry).is_some() {
+                    return Err(LoadError::Contract("启动入口文件名重复"));
                 }
             }
-            if registry
-                .insert(api.descriptor.implementation.as_str(), api)
-                .is_some()
-            {
-                return Err(LoadError::Contract("实现键重复"));
+            if let Some(api) = service {
+                validate(api)?;
+                for m in api.descriptor.methods.as_slice() {
+                    if methods
+                        .insert(m.wire.key, m.wire)
+                        .is_some_and(|prev| prev != m.wire)
+                    {
+                        return Err(LoadError::Contract("同方法键 wire 声明冲突"));
+                    }
+                }
+                if services
+                    .insert(
+                        api.descriptor.implementation.as_str(),
+                        Loaded {
+                            library,
+                            path,
+                            image,
+                            api,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(LoadError::Contract("实现键重复"));
+                }
             }
         }
-        Ok(Self(registry))
+        Ok(Self {
+            services,
+            bootstraps,
+        })
     }
-    /// 检查配置显式选出的 (实现键, 可选角色)。无角色的业务实例也要核对所需依赖。
-    ///
-    /// # Errors
-    /// 实现/依赖缺失或同角色版本/codec 不匹配时拒绝整组；角色不是实例身份。
-    pub fn check_bindings(&self, bindings: &[(&str, Option<&str>)]) -> Result<(), LoadError> {
-        let mut provided = BTreeMap::new();
-        let mut active = Vec::with_capacity(bindings.len());
-        for &(key, role) in bindings {
-            let api = self
-                .0
-                .get(key)
-                .ok_or(LoadError::Contract("选定实例的实现未装载"))?;
-            active.push(api.descriptor);
-            if let Some(name) = role {
-                let r = api
-                    .descriptor
-                    .roles
-                    .as_slice()
-                    .iter()
-                    .find(|r| r.name.as_str() == name)
-                    .ok_or(LoadError::Contract("实现未声明选定角色"))?;
-                let contract = (r.revision, r.codec);
-                if provided
-                    .insert(name, contract)
-                    .is_some_and(|old| old != contract)
-                {
-                    return Err(LoadError::Contract("同角色的修订或 codec 冲突"));
-                }
-            }
-        }
-        for d in active {
-            for r in d.requires.as_slice() {
-                if provided.get(r.name.as_str()) != Some(&(r.revision, r.codec)) {
-                    return Err(LoadError::Contract("所需角色、修订或 codec 不匹配"));
-                }
-            }
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn original_table(&self, key: &str) -> &'static ServiceApi {
+        self.services[key].api
+    }
+    pub(crate) fn descriptor(&self, name: &str) -> Option<&'static Descriptor> {
+        self.services.get(name).map(|lib| lib.api.descriptor)
+    }
+    pub(crate) fn bootstrap(&self, file: &OsStr) -> Option<&'static BootstrapEntry> {
+        self.bootstraps.get(file).copied()
     }
     /// 列出已装载描述；不表示有可用运行实例或监听器。
     pub fn descriptors(&self) -> impl Iterator<Item = &'static Descriptor> + '_ {
-        self.0.values().map(|p| p.descriptor)
+        self.services.values().map(|p| p.api.descriptor)
     }
     /// 唯一实例所有者的构造入口。创建不等于开始接收业务。
     ///
@@ -229,10 +237,42 @@ impl Implementations {
         args: CreateArgs<'_>,
         grants: IngressGrants,
     ) -> Result<Instance, Status> {
-        let api = *self.0.get(key).ok_or(Status::NOT_FOUND)?;
+        let api = self.services.get(key).ok_or(Status::NOT_FOUND)?.api;
+        Self::construct(api, args, grants, |args, out| (api.create)(args, out))
+    }
+    pub(crate) fn create_with_startup_input(
+        &self,
+        key: &str,
+        args: CreateArgs<'_>,
+        grants: IngressGrants,
+        input: &File,
+    ) -> Result<Instance, Status> {
+        let lib = self.services.get(key).ok_or(Status::NOT_FOUND)?;
+        // SAFETY: load_startup 的受信产物约定 v1 精确类型；先定位，不调用，归属另核。
+        let create = unsafe {
+            lib.library
+                .get::<StartupInputCreateV1>(STARTUP_INPUT_CREATE_V1)
+        }
+        .map_err(|_| Status::DENIED)?;
+        if image_base(*create as *const c_void, &lib.path) != Some(lib.image) {
+            return Err(Status::DENIED);
+        }
+        Self::construct(lib.api, args, grants, |args, out| {
+            // SAFETY: 原 driver 以原槽实现选择此常驻库；上面已核其根与函数归属。独占空输出槽；
+            // 原槽已经验证的 File 由调用 driver 借到同步返回，不能随清单等待者取消而失效。
+            unsafe { create(args, input.as_raw_fd(), out) }
+        })
+    }
+    fn construct<'a>(
+        api: &'static ServiceApi,
+        args: CreateArgs<'a>,
+        grants: IngressGrants,
+        create: impl FnOnce(CreateArgs<'a>, &mut *mut ()) -> Status,
+    ) -> Result<Instance, Status> {
         let address = ServiceAddress::try_from(args.address).map_err(|_| Status::PROTOCOL)?;
+        args.validate_host()?;
         let mut out = ptr::null_mut();
-        let status = (api.create)(args, &mut out);
+        let status = create(args, &mut out);
         if status != Status::OK {
             return Err(status);
         }
@@ -246,14 +286,40 @@ impl Implementations {
         })
     }
 }
-fn load(path: &Path) -> Result<&'static ServiceApi, LoadError> {
+// dladdr 给出已映射地址的实际来源。只核基址及文件，不按这个名字重新 dlopen。
+fn image_base(symbol: *const c_void, expected: &Path) -> Option<usize> {
+    let mut info = std::mem::MaybeUninit::<nix::libc::Dl_info>::uninit();
+    // SAFETY: dladdr 只查询已装载的地址；info 为可写且足够大的输出。
+    if unsafe { nix::libc::dladdr(symbol, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    // SAFETY: dladdr 成功已填写输出，所属库保持常驻。
+    let info = unsafe { info.assume_init() };
+    if info.dli_fname.is_null() || info.dli_fbase.is_null() {
+        return None;
+    }
+    // SAFETY: 成功返回的 dli_fname 是装载器提供的、在映像常驻期间有效的 NUL 结束串。
+    let path = unsafe { CStr::from_ptr(info.dli_fname) };
+    (Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()))
+        .canonicalize()
+        .ok()?
+        == expected)
+        .then_some(info.dli_fbase.addr())
+}
+fn load(path: &Path) -> Result<(&'static RawLibrary, usize, ServiceModuleRef), LoadError> {
     let err = |e| LoadError::Library(path.to_owned(), Box::new(e));
-    let header = lib_header_from_path(path).map_err(err)?;
+    let library = Box::leak(Box::new(RawLibrary::load_at(path).map_err(err)?));
+    // SAFETY: 与原装载契约相同，受信库进程常驻；先核根符号本身确在本库，再初始化全表。
+    let root = unsafe { abi_header_from_raw_library(library) }.map_err(err)?;
+    let image = image_base(ptr::from_ref(&*root).cast(), path)
+        .ok_or(LoadError::Contract("根符号不属于指定库"))?;
+    // SAFETY: 同一常驻句柄，根归属已核；保留上游头部、C ABI 与递归布局检查。
+    let header = unsafe { lib_header_from_raw_library(library) }.map_err(err)?;
     if header.layout().is_none() {
         return Err(LoadError::Contract("不接受省略根布局的库"));
     }
     let m = header.init_root_module::<ServiceModuleRef>().map_err(err)?;
-    Ok((m.ace_service_v1())())
+    Ok((library, image, m))
 }
 #[derive(PartialEq, Eq)]
 enum Phase {
@@ -356,8 +422,8 @@ impl Instance {
             return Progress::idle(status);
         }
         let action = match &event {
-            Control::Prepare if self.phase == Phase::Created => Some(LifecycleAction::Prepare),
-            Control::Start if self.phase == Phase::Prepared => Some(LifecycleAction::Start),
+            Control::Prepare(_) if self.phase == Phase::Created => Some(LifecycleAction::Prepare),
+            Control::Start(_) if self.phase == Phase::Prepared => Some(LifecycleAction::Start),
             Control::LifecyclePoll(a, _) if self.phase == Phase::Initializing(*a) => Some(*a),
             Control::Poll(_) if self.is_running() => None,
             Control::Event(e) if self.is_running() => {
@@ -405,6 +471,14 @@ impl Instance {
     }
     /// 单次接纳。未发布、未知方法、权限或形状不符均不取走对象。source/入口来自宿主，不是公网帧。
     pub fn message(&mut self, msg: Message<'_>, slot: &mut LocalSlot) -> Status {
+        self.message_with_timeout(msg, slot, || Some(msg.request.timeout_ms))
+    }
+    pub(crate) fn message_with_timeout(
+        &mut self,
+        mut msg: Message<'_>,
+        slot: &mut LocalSlot,
+        timeout_ms: impl FnOnce() -> Option<u64>,
+    ) -> Status {
         if !self.is_running() {
             return self.unavailable();
         }
@@ -450,6 +524,11 @@ impl Instance {
         {
             return Status::PROTOCOL;
         }
+        // 复核本地布局也花费原 RPC 的时间；在同一回调入口只填写已验证形状的原字段。
+        let Some(timeout_ms) = timeout_ms() else {
+            return Status::TIMEOUT;
+        };
+        msg.request.timeout_ms = timeout_ms;
         // SAFETY: 函数表已核验；唯一活句柄和 slot 在回调中独占，外部字节仅借用。
         let status = unsafe { (self.api.on_message)(self.state.as_ptr(), msg, slot) };
         if status == Status::FAULTED {
@@ -475,6 +554,7 @@ pub static UNAVAILABLE: HostApi = HostApi {
     invoke: unavailable,
     wake: inactive_wake,
     startup_peer_check: RNone,
+    streams: RNone,
 };
 extern "C" fn unavailable(_: u64, op: HostOp<'_>, slot: &mut LocalSlot) -> HostResult {
     HostResult::status(op.validate(slot).err().unwrap_or(Status::NOT_READY))
@@ -488,6 +568,7 @@ pub fn inspection_args(address: ServiceAddress, boot: u64, config: &[u8]) -> Cre
         wake_token: NonZeroU64::MIN,
         limits: SdkLimits {
             task_slots: NonZeroU32::MIN,
+            stream_tasks: 0,
             payload_bytes: NonZeroU64::MIN,
         },
         address: address.bits(),
@@ -512,8 +593,6 @@ mod tests {
         const D: Descriptor = Descriptor::new(
             "test",
             "",
-            &[],
-            &[],
             &[Method {
                 wire: W,
                 directions: 1,

@@ -2,9 +2,9 @@ use super::super::network::tcp::read_error;
 use super::*;
 use ace_net_proto::{Frame, Message as Kind, NodeEntry, Route, RpcError};
 use ace_transport::PUBLIC_HEADER;
-use std::num::NonZeroU16;
+use std::{future::poll_fn, num::NonZeroU16, pin::Pin, task::Poll};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{
         TcpListener, TcpSocket, TcpStream,
         tcp::{ReadHalf, WriteHalf},
@@ -129,10 +129,10 @@ pub(super) async fn connection(c: Arc<Core>, h: ResourceHandle, io: Signals, soc
             s.peers.link(h)?;
             if let Err(e) = s.peers.check_boot(v.node.get(), v.boot.get()) {
                 drop(s);
-                eprintln!(
+                c.log.diagnostic(format_args!(
                     "peer-stale node={} boot={} link={}",
                     v.node, v.boot, h.generation
-                );
+                ));
                 return Err(e);
             }
             let l = s.peers.links.get_mut(&h.id).ok_or(Status::UNREACHABLE)?;
@@ -189,6 +189,14 @@ async fn read(
         if r.read(&mut prefix[..1]).await.map_err(read_error)? == 0 {
             return Ok(());
         }
+        // 等候下一帧的空闲不计入它；从本端读到第一字节起计头、包体和接纳等待。
+        let started = Instant::now();
+        #[cfg(test)]
+        let watch = super::tests::WATCH_READ.swap(false, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if watch {
+            crate::runtime::tests::trace(h.id, "deadline-peer-first-byte");
+        }
         r.read_exact(&mut prefix[1..8]).await.map_err(read_error)?;
         if PeerReady::decode(&prefix[..8]).is_ok() {
             let mut s = lock(&c.state);
@@ -222,7 +230,11 @@ async fn read(
         {
             return Err(Status::PROTOCOL);
         }
-        let checked = c.preflight(&lock(&c.state), h, route, head)?;
+        let checked = c.preflight(&lock(&c.state), h, route, head, started)?;
+        #[cfg(test)]
+        if watch {
+            crate::runtime::tests::trace(h.id, "deadline-peer-header");
+        }
         let b = if checked.is_ok() {
             let mut b = vec![0; head.body_len as usize];
             r.read_exact(&mut b).await.map_err(read_error)?;
@@ -267,12 +279,12 @@ async fn read(
             if head.message == Kind::Send
                 && let Err(e) = result
             {
-                eprintln!(
+                c.log.diagnostic(format_args!(
                     "peer-send-rejected source={} target={} status={}",
                     route.source.bits(),
                     route.destination.bits(),
                     e.0
-                );
+                ));
             } else {
                 result?;
             }
@@ -282,6 +294,29 @@ async fn read(
             let owner = l.owner;
             s.actors[&owner].signal.notify_one();
         }
+    }
+}
+// 只有首个写入有期限。Pending 没有写入任何字节；成功推进后，剩余字节必须使用同一个头。
+async fn write_request(
+    w: &mut (impl AsyncWrite + Unpin),
+    b: &mut [u8],
+    deadline: Instant,
+) -> Result<bool, Status> {
+    let first = poll_fn(|cx| {
+        let Some(ms) = rpc::remaining_ms(deadline, Instant::now()) else {
+            return Poll::Ready(Ok(None));
+        };
+        // 入队时已编码的 NodeFrame 请求扩展：响应上限 u32 之后是原 timeout_ms u64。
+        b[PUBLIC_HEADER + 4..PUBLIC_HEADER + 12].copy_from_slice(&ms.get().to_le_bytes());
+        Pin::new(&mut *w).poll_write(cx, b).map(|r| r.map(Some))
+    });
+    match tokio::time::timeout_at(deadline, first).await {
+        Ok(Ok(Some(n))) if n != 0 => {
+            w.write_all(&b[n..]).await.map_err(unreachable)?;
+            Ok(true)
+        }
+        Ok(Ok(None)) | Err(_) => Ok(false),
+        Ok(Err(_) | Ok(Some(_))) => Err(Status::UNREACHABLE),
     }
 }
 async fn write(
@@ -294,8 +329,8 @@ async fn write(
     loop {
         let next = {
             let mut s = lock(&c.state);
-            let queued = s.peers.link(h)?.out.front().map(|o| o.bytes.clone());
-            let reply = if favor_reply || queued.is_none() {
+            let empty = s.peers.link(h)?.out.is_empty();
+            let reply = if favor_reply || empty {
                 s.pop_port(h.id)
             } else {
                 None
@@ -326,16 +361,45 @@ async fn write(
                 NodeFrame::Routed(route, response)
                     .encode_into(&mut b, c.limits())
                     .map_err(|_| Status::PROTOCOL)?;
-                Some((Arc::from(b), false))
+                Some((b.into_boxed_slice(), false, None))
             } else {
-                queued.map(|b| (b, true))
+                s.peers
+                    .links
+                    .get_mut(&h.id)
+                    .and_then(|l| l.out.front_mut())
+                    .map(|o| {
+                        // 只移动待写缓冲，保留队首条数、字节及发送者额度直到完成或未写即超时。
+                        (std::mem::take(&mut o.bytes), true, o.request)
+                    })
             }
         };
-        if let Some((b, queued)) = next {
-            w.write_all(&b).await.map_err(unreachable)?;
+        if let Some((mut b, queued, request)) = next {
+            #[cfg(test)]
+            if !queued && super::tests::HOLD_REPLY.swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                crate::runtime::tests::trace(h.id, "guard-peer-output-held");
+                super::tests::RESUME_REPLY.notified().await;
+            }
+            let expired = if let Some(r) = request {
+                #[cfg(test)]
+                if super::tests::HOLD_WRITE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    crate::runtime::tests::trace(h.id, "deadline-peer-write");
+                }
+                !write_request(w, &mut b, r.deadline).await?
+            } else {
+                w.write_all(&b).await.map_err(unreachable)?;
+                false
+            };
             favor_reply = queued;
             if queued {
                 let mut s = lock(&c.state);
+                if let Some(r) = request.filter(|_| expired)
+                    && s.pending.get(&r.token).is_some_and(|p| {
+                        p.remote.is_some_and(|v| v.link == h) && matches!(p.stage, rpc::Stage::Open)
+                    })
+                {
+                    s.finish_error(r.token, Status::TIMEOUT);
+                }
                 let l = s.peers.links.get_mut(&h.id).ok_or(Status::UNREACHABLE)?;
                 l.out.pop_front();
                 l.queued_bytes -= b.len();
@@ -348,5 +412,62 @@ async fn write(
         } else {
             io.write.notified().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_request_times_out_only_before_any_bytes() {
+        let in_flight = Duration::from_millis(100);
+        let pattern = [0xc7; 140];
+        // 一个字节的背压：未推进的首写可以到期，已经写出的首字节不能撤销。
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        tx.write_all(&[0x21]).await.unwrap();
+        let mut b = pattern;
+        assert_eq!(
+            write_request(&mut tx, &mut b, Instant::now() + in_flight).await,
+            Ok(false)
+        );
+        drop(tx);
+        let mut received = Vec::new();
+        rx.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, [0x21]);
+
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        let at = Instant::now() + in_flight;
+        let send = async move {
+            let mut bytes = pattern;
+            (write_request(&mut tx, &mut bytes, at).await, bytes)
+        };
+        let read = async move {
+            let mut bytes = [0; 140];
+            rx.read_exact(&mut bytes[..1]).await.unwrap();
+            tokio::time::sleep_until(at).await;
+            rx.read_exact(&mut bytes[1..]).await.unwrap();
+            bytes
+        };
+        let ((result, encoded), received) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, read) })
+                .await
+                .unwrap();
+        assert_eq!(result, Ok(true));
+        assert_eq!(encoded, received);
+        let ms = u64::from_le_bytes(
+            received[PUBLIC_HEADER + 4..PUBLIC_HEADER + 12]
+                .try_into()
+                .unwrap(),
+        );
+        assert!((1..=100).contains(&ms));
+        assert_eq!(
+            &received[..PUBLIC_HEADER + 4],
+            &pattern[..PUBLIC_HEADER + 4]
+        );
+        assert_eq!(
+            &received[PUBLIC_HEADER + 12..],
+            &pattern[PUBLIC_HEADER + 12..]
+        );
     }
 }

@@ -1,6 +1,8 @@
 //! 节点 TCP 的资源与代次。只执行受权 owner 的裁决，不解释成员 DTO 或选择拨号方。
 mod io;
 mod route;
+#[cfg(test)]
+mod tests;
 use super::*;
 use crate::loader::check_peer_method;
 use ace_net_proto::{
@@ -61,8 +63,14 @@ struct Link {
     task: Option<JoinHandle<()>>,
     reservation: Option<Arc<Permit>>,
 }
+#[derive(Clone, Copy)]
+struct RequestDeadline {
+    token: u64,
+    deadline: Instant,
+}
 struct Output {
-    bytes: Arc<[u8]>,
+    bytes: Box<[u8]>,
+    request: Option<RequestDeadline>,
     _charge: Option<Permit>,
 }
 impl Link {
@@ -76,10 +84,11 @@ impl Link {
             PeerStage::Candidate
         }
     }
-    fn queue(&mut self, bytes: Vec<u8>, charge: Option<Permit>) {
+    fn queue(&mut self, bytes: Vec<u8>, charge: Option<Permit>, request: Option<RequestDeadline>) {
         self.queued_bytes += bytes.len();
         self.out.push_back(Output {
             bytes: bytes.into(),
+            request,
             _charge: charge,
         });
         self.io.write.notify_one();
@@ -87,7 +96,7 @@ impl Link {
     fn ready(&mut self) {
         if self.admitted && !self.ready_queued && self.closing.is_none() {
             // 专用的一条 8B 槽，在第一条路由数据之前排入同一有序流。
-            self.queue(PeerReady.encode().into(), None);
+            self.queue(PeerReady.encode().into(), None, None);
             self.ready_queued = true;
             self.data_notice = self.remote_ready;
         }
@@ -98,14 +107,30 @@ impl Link {
         limits: FrameLimits,
         cap: usize,
         charge: Option<Permit>,
+        deadline: Option<Instant>,
     ) -> Result<(), Status> {
-        let (head, body) = match &frame {
-            NodeFrame::Control(_, b) => (104, b.len()),
-            NodeFrame::Routed(r, f) => (
-                120 + 8 * usize::from(matches!(r.entry, ace_net_proto::NodeEntry::Player(_)))
-                    + 12 * usize::from(matches!(f.message, ace_net_proto::Message::Request(_))),
-                f.body.len(),
-            ),
+        let (head, body, session) = match &frame {
+            NodeFrame::Control(_, b) => (104, b.len(), None),
+            NodeFrame::Routed(r, f) => {
+                let session = match f.message {
+                    ace_net_proto::Message::Request(call) => Some(call.session),
+                    _ => None,
+                };
+                (
+                    120 + 8 * usize::from(matches!(r.entry, ace_net_proto::NodeEntry::Player(_)))
+                        + 12 * usize::from(session.is_some()),
+                    f.body.len(),
+                    session,
+                )
+            }
+        };
+        let request = match (session, deadline) {
+            (Some(session), Some(deadline)) => Some(RequestDeadline {
+                token: session.get(),
+                deadline,
+            }),
+            (None, None) => None,
+            _ => return Err(Status::PROTOCOL),
         };
         let size = body
             .checked_add(head)
@@ -118,7 +143,7 @@ impl Link {
         frame
             .encode_into(&mut bytes, limits)
             .map_err(|_| Status::PROTOCOL)?;
-        self.queue(bytes, charge);
+        self.queue(bytes, charge, request);
         Ok(())
     }
 }
@@ -501,6 +526,7 @@ impl Core {
                     self.limits(),
                     self.b.net_frame_bytes.get(),
                     None,
+                    None,
                 );
                 if r == Err(Status::BUSY) {
                     l.writable = rpc::WriteInterest::Waiting;
@@ -553,9 +579,9 @@ impl Core {
                     })
                     .await;
                     if !matches!(saved, Ok(Ok(_))) {
-                        eprintln!(
+                        c.log.diagnostic(format_args!(
                             "peer-watermark save failed node={node} boot={boot}; admission disabled"
-                        );
+                        ));
                     }
                     let mut s = lock(&c.state);
                     if let Ok(Ok(boots)) = saved {

@@ -36,6 +36,15 @@ impl Service for ExportCluster {
                 ));
                 return Status::NOT_FOUND;
             }
+            self.ctx.command(HostOp::Log(
+                0,
+                format!(
+                    "export-resolve source={} node={} remaining_ms={}",
+                    m.source, q.node, m.request.timeout_ms
+                )
+                .as_str()
+                .into(),
+            ));
         }
         self.directory.on_message(m, slot)
     }

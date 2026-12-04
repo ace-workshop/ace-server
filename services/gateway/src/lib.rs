@@ -50,8 +50,6 @@ impl<C: RoutingCodec> ActorService for Routes<C> {
     const DESCRIPTOR: Descriptor = Descriptor::new(
         "gateway",
         env!("CARGO_PKG_VERSION"),
-        &[Role::new(gateway::ROLE, gateway::REVISION, C::ID)],
-        &[Role::new(watchdog::ROLE, watchdog::REVISION, C::ID)],
         &[
             Self::BIND.descriptor(),
             Self::KICK.descriptor(),

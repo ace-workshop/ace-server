@@ -1,13 +1,16 @@
 //! 正式 runtime 的跨库夹具；复用同一份标量、字符串和向量以及真实 ace codec 计数器。
+mod source_check;
+mod streams;
 use super::{
     Codec, DECODE, ENCODE, PeerSample, RELEASED, Relaxed, Sample, Selected, WIRE_DIGEST, observed,
 };
 use ace_codec::{CodecError, Format, Limits, NoReply, Schema};
-pub use ace_server_sdk::native::ServiceModuleRef;
 use ace_server_sdk::{
     Actor, ActorService, Context, Direction, FromLocal, Handler, Incoming, LocalDto, RpcMethod,
     Service, ServiceAddress, State, Status, TypedMethod, TypedRpcError, native::*,
 };
+pub use ace_server_sdk::{export_startup_input_service, native::ServiceModuleRef};
+use source_check::SourceCheck;
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
@@ -134,6 +137,8 @@ type Create = Pin<Box<dyn Future<Output = Result<ServiceAddress, Status>> + Send
 struct Fixture<const CALLER: bool> {
     ctx: Context,
     config: Vec<u8>,
+    source_check: SourceCheck,
+    listener: Option<ace_server_sdk::ManagedListener>,
     ticket: Option<Create>,
     released: bool,
     wait: Vec<Waker>,
@@ -162,21 +167,30 @@ const MARK: RpcMethod<Word, NoReply> = RpcMethod::send(
     TypedMethod::<Little, Word, NoReply>::one_way(105),
     Direction::Both,
 );
-impl<const C: bool> ActorService for Fixture<C> {
-    const DESCRIPTOR: Descriptor = Descriptor::new(
-        if C { "test.caller" } else { "test.echo" },
-        "runtime",
-        &[],
-        &[],
-        if C { &CALLER_METHODS } else { &ECHO_METHODS },
-    );
-    fn create(ctx: Context, config: &[u8]) -> Result<Self, Status> {
-        log(&ctx, "create");
+pub(crate) fn mode(config: &[u8]) -> Result<String, Status> {
+    let mut fields: toml::Table =
+        toml::from_str(std::str::from_utf8(config).map_err(|_| Status::PROTOCOL)?)
+            .map_err(|_| Status::PROTOCOL)?;
+    match fields.remove("mode") {
+        Some(toml::Value::String(mode)) if fields.is_empty() => Ok(mode),
+        None if fields.is_empty() => Ok(String::new()),
+        _ => Err(Status::PROTOCOL),
+    }
+}
+impl<const C: bool> Fixture<C> {
+    fn configured(
+        ctx: Context,
+        config: &[u8],
+        input: Option<ace_server_sdk::StartupInput>,
+    ) -> Result<Self, Status> {
         if config == b"reject" {
             return Err(Status::DENIED);
         }
+        let (source_check, config) = SourceCheck::config(input, config)?;
         Ok(Self {
             ctx,
+            source_check,
+            listener: None,
             config: config.into(),
             ticket: None,
             released: false,
@@ -186,9 +200,130 @@ impl<const C: bool> ActorService for Fixture<C> {
             marks: Default::default(),
         })
     }
+}
+impl<const C: bool> ActorService for Fixture<C> {
+    const DESCRIPTOR: Descriptor = Descriptor::new(
+        if C { "test.caller" } else { "test.echo" },
+        "runtime",
+        if C { &CALLER_METHODS } else { &ECHO_METHODS },
+    );
+    fn create(ctx: Context, config: &[u8]) -> Result<Self, Status> {
+        log(&ctx, "create");
+        Self::configured(ctx, mode(config)?.as_bytes(), None)
+    }
+    fn create_with_startup_input(
+        ctx: Context,
+        config: &[u8],
+        input: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Self, Status> {
+        use std::{fs::File, io::Read};
+        log(&ctx, "startup-input-entered");
+        let mode = mode(config)?;
+        let held = mode == "case-sink-held";
+        if held {
+            log(&ctx, "hold-callback");
+        }
+        let mut file = File::from(input.try_clone_to_owned().map_err(|_| Status::DENIED)?);
+        log(&ctx, "startup-input-copied");
+        if held {
+            let mut marker = [0; 8];
+            file.read_exact(&mut marker).map_err(|_| Status::PROTOCOL)?;
+            if &marker != b"original" {
+                return Err(Status::PROTOCOL);
+            }
+            log(&ctx, "startup-input-original-bytes");
+        }
+        Self::configured(
+            ctx,
+            mode.as_bytes(),
+            Some(ace_server_sdk::StartupInput::from_owned(file)?),
+        )
+    }
+    fn running(state: State<Self>) -> Option<Handler> {
+        if let Some(listener) = state.with(|s| s.listener.take()) {
+            return Some(streams::accept(state, listener));
+        }
+        SourceCheck::running(state)
+    }
     fn handle(state: State<Self>, msg: Incoming) -> Handler {
+        if state.with(|s| s.config == b"guarded-owner") {
+            let ctx = state.with(|s| s.ctx.clone());
+            return msg.handle_on_accept(CMD, move |q| {
+                if q.0 == 4 {
+                    log(&ctx, "deadline-guard-held");
+                }
+                // 断链对照在保留已移交子时，再认领一个尚未回复的普通模板。
+                let name = if q.0 == 5 { "child" } else { "guard-child" };
+                let create = (q.0 != 0).then(|| ctx.create_service(name));
+                if q.0 == 4 {
+                    let status = create
+                        .as_ref()
+                        .and_then(|r| r.as_ref().err())
+                        .copied()
+                        .unwrap_or(Status::OK);
+                    log(&ctx, &format!("deadline-guard-status {}", status.0));
+                }
+                async move {
+                    let address = if let Some(start) = create {
+                        let child = start?.await?;
+                        ctx.subscribe(child)?;
+                        if q.0 == 5 {
+                            state.with(|s| s.released = false);
+                        }
+                        log(&ctx, "guard-claimed");
+                        match q.0 {
+                            1 => std::future::pending::<()>().await,
+                            2 => (),
+                            5 => {
+                                // 断链不取消已接纳的任务：用原 Gone 唤醒，释放其输入和迟回。
+                                poll_fn(|cx| {
+                                    state.with(|s| {
+                                        if s.released {
+                                            Poll::Ready(())
+                                        } else {
+                                            s.wait.push(cx.waker().clone());
+                                            Poll::Pending
+                                        }
+                                    })
+                                })
+                                .await;
+                                return Err(Status::STOPPED.into());
+                            }
+                            _ => return Err(Status::PROTOCOL.into()),
+                        }
+                        child.bits()
+                    } else {
+                        0
+                    };
+                    Ok((Word(address), move |accepted| {
+                        log(
+                            &ctx,
+                            if accepted {
+                                "guard-local-reply"
+                            } else {
+                                "guard-not-delivered"
+                            },
+                        );
+                    }))
+                }
+            });
+        }
+        if state.with(|s| s.config.starts_with(b"case-")) {
+            return SourceCheck::handle(state, msg);
+        }
         let key = msg.wire().key;
         let measure = state.with(|s| s.config.starts_with(b"measure-"));
+        if key == 105
+            && state
+                .with(|s| s.config == b"peer-echo" && msg.source().node() == s.ctx.address().node())
+        {
+            let ctx = state.with(|s| s.ctx.clone());
+            return msg.receive(MARK, move |q| async move {
+                if q.0 == ServiceAddress::MAX_SEQUENCE - 5 {
+                    ctx.command(HostOp::ServiceStop(ctx.address().bits()));
+                }
+            });
+        }
         if key == 105 {
             if state.with(|s| s.config == b"peer-probe" && msg.source() == s.ctx.address()) {
                 let ctx = state.with(|s| s.ctx.clone());
@@ -208,6 +343,19 @@ impl<const C: bool> ActorService for Fixture<C> {
             });
         }
         if key == 104 {
+            state.with(|s| {
+                if s.config == b"peer-echo" {
+                    log(
+                        &s.ctx,
+                        &format!(
+                            "peer-send source={} target={} method={key} service={}",
+                            msg.source().bits(),
+                            s.ctx.address().bits(),
+                            matches!(msg.entry(), Entry::Service)
+                        ),
+                    );
+                }
+            });
             return msg.receive(ONEWAY, move |q| async move {
                 assert_eq!(q.id, 9);
                 state.with(|s| log(&s.ctx, "oneway"));
@@ -229,9 +377,13 @@ impl<const C: bool> ActorService for Fixture<C> {
                 log(
                     &ctx,
                     &format!(
-                        "peer-input source={} target={} method={key}",
+                        "peer-input source={} target={} method={key} service={} remaining_ms={}",
                         msg.source().bits(),
-                        ctx.address().bits()
+                        ctx.address().bits(),
+                        matches!(msg.entry(), Entry::Service),
+                        msg.deadline().map_or(0, |at| at
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis())
                     ),
                 );
             }
@@ -270,6 +422,7 @@ impl<const C: bool> ActorService for Fixture<C> {
                 ))
             });
         }
+        let deadline = msg.deadline();
         msg.handle(CMD, move |q| async move {
             let addr = || {
                 ServiceAddress::try_from(ok(ctx.command(HostOp::Resolve("echo".into())))?)
@@ -297,6 +450,79 @@ impl<const C: bool> ActorService for Fixture<C> {
                 return Ok(Word(value));
             }
             let result = match command {
+                60..=63 => streams::command(state, &ctx, command).await?,
+                64 | 65 => {
+                    let until = deadline.ok_or(Status::PROTOCOL)?;
+                    let left = until
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64;
+                    log(&ctx, &format!("deadline-handler {command} {left}"));
+                    left
+                }
+                66 => {
+                    let end = deadline.ok_or(Status::PROTOCOL)?;
+                    let dst = addr()?;
+                    let expiry = std::time::Instant::now();
+                    let word = 64u64.to_le_bytes();
+                    let request = Outbound {
+                        destination: dst.bits(),
+                        wire: CMD.descriptor().wire,
+                        body: Body {
+                            representation: Representation::Bytes,
+                            bytes: word.as_slice().into(),
+                        },
+                        entry: Entry::Service,
+                        timeout_ms: 1000,
+                        reply: ReplyBudget {
+                            representation: Representation::Bytes,
+                            ceiling: 8,
+                        },
+                    };
+                    assert!(matches!(
+                        ctx.call_until(CMD, dst, Word(64), expiry, 8),
+                        Err(TypedRpcError::Status(Status::TIMEOUT))
+                    ));
+                    assert!(matches!(
+                        ctx.raw_call_until(request, expiry),
+                        Err(Status::TIMEOUT)
+                    ));
+                    let typed = ctx.call_until(CMD, dst, Word(64), end, 8)?.await?.0;
+                    let raw = ctx.raw_call_until(request, end)?.await?;
+                    let raw = u64::from_le_bytes(raw[..].try_into().map_err(|_| Status::PROTOCOL)?);
+                    log(
+                        &ctx,
+                        &format!("deadline-downstream typed={typed} raw={raw}"),
+                    );
+                    assert!(typed > 0 && (1..=1000).contains(&raw));
+                    raw
+                }
+                67 => {
+                    let reply = {
+                        let alias = String::from("echo");
+                        ctx.call(sample(103, C), alias.as_str(), input(27), 2000, 1024)?
+                    };
+                    reply.await?.id
+                }
+                68 => {
+                    ctx.send(ONEWAY, "echo", input(9))?;
+                    68
+                }
+                69 => match ctx.call(sample(103, C), "test.echo", input(27), 2000, 1024) {
+                    Err(TypedRpcError::Status(Status::NOT_FOUND)) => 69,
+                    _ => return Err(Status::PROTOCOL.into()),
+                },
+                70 => {
+                    match (
+                        ctx.send(ONEWAY, "missing", input(9)),
+                        ctx.call(sample(103, C), "missing", input(27), 2000, 1024),
+                    ) {
+                        (
+                            Err(TypedRpcError::Status(Status::NOT_FOUND)),
+                            Err(TypedRpcError::Status(Status::NOT_FOUND)),
+                        ) => 70,
+                        _ => return Err(Status::PROTOCOL.into()),
+                    }
+                }
                 1..=3 => {
                     let r = ctx
                         .call(sample(100 + q.0 as u32, C), addr()?, input(27), 2000, 1024)?
@@ -405,22 +631,28 @@ impl<const C: bool> ActorService for Fixture<C> {
                     ));
                     u64::from(Status::TIMEOUT.0)
                 }
-                32 => ctx
-                    .create_service("test.caller", b"", Some("source"))?
-                    .await?
-                    .bits(),
+                32 => ctx.create_service("source")?.await?.bits(),
                 33 | 38 => {
+                    struct Awaiting<'a>(&'a Context);
+                    impl Drop for Awaiting<'_> {
+                        fn drop(&mut self) {
+                            log(self.0, "awaiting-rpc-dropped");
+                        }
+                    }
                     let mut qv = input(9000);
                     qv.0.samples.reserve(128);
-                    ctx.call(
+                    let call = ctx.call(
                         sample(if q.0 == 33 { 101 } else { 103 }, C),
                         addr()?,
                         qv,
                         2000,
                         1024,
-                    )?
-                    .await?
-                    .id
+                    )?;
+                    let _awaiting = Awaiting(&ctx);
+                    log(&ctx, "awaiting-rpc");
+                    let reply = call.await;
+                    log(&ctx, "awaiting-rpc-resumed");
+                    reply?.id
                 }
                 35 => {
                     let bits = 19u64.to_le_bytes();
@@ -529,12 +761,9 @@ impl<const C: bool> ActorService for Fixture<C> {
                 40 => ok(ctx.command(HostOp::TimerSet(3000, 2000)))?,
                 30 => state.with(|s| s.ticks),
                 31 => state.with(|s| s.marks.len() as u64),
-                20 => ctx
-                    .create_service("test.echo", b"", Some("child"))?
-                    .await?
-                    .bits(),
+                20 => ctx.create_service("child")?.await?.bits(),
                 21 => {
-                    let f = ctx.create_service("test.echo", b"", Some("unclaimed"))?;
+                    let f = ctx.create_service("unclaimed")?;
                     state.with(|s| s.ticket = Some(Box::pin(f)));
                     21
                 }
@@ -544,10 +773,7 @@ impl<const C: bool> ActorService for Fixture<C> {
                     22
                 }
                 23 => {
-                    let e = ctx
-                        .create_service("test.echo", b"reject", Some("rejected"))?
-                        .await
-                        .unwrap_err();
+                    let e = ctx.create_service("rejected")?.await.unwrap_err();
                     u64::from(e.0)
                 }
                 24 => {
@@ -585,7 +811,44 @@ impl<const C: bool> ActorService for Fixture<C> {
     }
     fn control(&mut self, op: Control<'_>) -> Progress {
         let s = match op {
-            Control::Prepare if self.config == b"peer-probe" => {
+            Control::Prepare(_) | Control::Start(_) if self.config == b"slow-actions" => {
+                match self.ctx.event_timer(2100, 0) {
+                    Ok(timer) => {
+                        self.init = Some(timer);
+                        Status::PENDING
+                    }
+                    Err(e) => e,
+                }
+            }
+            Control::LifecycleEvent(action, Event::Timer(h))
+                if self.config == b"slow-actions" && self.init == Some(h) =>
+            {
+                self.init = None;
+                log(&self.ctx, "slow-action-complete");
+                self.ctx.command(HostOp::LifecycleReady(action)).status
+            }
+            Control::LifecyclePoll(_, _)
+                if self.config == b"slow-actions" && self.init.is_none() =>
+            {
+                Status::OK
+            }
+            Control::Start(_) if self.config == b"stream-listen" => match self.ctx.stream_listen(1)
+            {
+                Ok(l) => {
+                    log(
+                        &self.ctx,
+                        &format!("stream-listen Tcp 127.0.0.1:{}", l.port()),
+                    );
+                    self.listener = Some(l);
+                    Status::OK
+                }
+                Err(e) => e,
+            },
+            Control::Start(_) if self.config == b"stream-publish-barrier" => {
+                log(&self.ctx, "hold-callback");
+                Status::OK
+            }
+            Control::Prepare(_) if self.config == b"peer-probe" => {
                 match self.ctx.net_listen(Transport::Tcp, "127.0.0.1:0") {
                     Ok(h) => {
                         self.init = Some(h);
@@ -645,7 +908,7 @@ impl<const C: bool> ActorService for Fixture<C> {
                 NetEvent::Accepted(..) | NetEvent::Writable(_) | NetEvent::Error(..) => Status::OK,
                 _ => Status::PROTOCOL,
             },
-            Control::Prepare if self.config == b"timer-init" => {
+            Control::Prepare(_) if self.config == b"timer-init" => {
                 let r = self.ctx.command(HostOp::TimerSet(1, 0));
                 if r.status != Status::OK {
                     return Progress::idle(r.status);
@@ -656,20 +919,18 @@ impl<const C: bool> ActorService for Fixture<C> {
                 });
                 Status::PENDING
             }
-            Control::Prepare if self.config == b"dependency" => {
-                self.ctx
-                    .command(HostOp::ResolvePrepared("echo".into()))
-                    .status
+            Control::Prepare(target) if self.config == b"dependency" => {
+                target.get("echo").err().unwrap_or(Status::OK)
             }
-            Control::Prepare if self.config == b"pause-prepare" => {
+            Control::Prepare(_) if self.config == b"pause-prepare" => {
                 native_pause(&self.ctx, "native-prepare");
                 Status::OK
             }
-            Control::Prepare if self.config == b"never-ready" => {
+            Control::Prepare(_) if self.config == b"never-ready" => {
                 log(&self.ctx, "prepare-pending");
                 Status::PENDING
             }
-            Control::Prepare | Control::Start => Status::OK,
+            Control::Prepare(_) | Control::Start(_) => Status::OK,
             Control::LifecycleEvent(LifecycleAction::Prepare, Event::Timer(h))
                 if self.init == Some(h) =>
             {
@@ -732,7 +993,8 @@ async fn peer_probe<const C: bool>(ctx: &Context, word: u64) -> Result<u64, Type
     let command = word & max;
     let node = (word >> 48) as u16;
     if command == max - 5 {
-        return ok(ctx.command(HostOp::ServiceStop(address("echo")?.bits()))).map_err(Into::into);
+        ctx.send(MARK, "echo", Word(command))?;
+        return Ok(0);
     }
     if command == max - 6 {
         return ctx
@@ -740,40 +1002,78 @@ async fn peer_probe<const C: bool>(ctx: &Context, word: u64) -> Result<u64, Type
             .map_or_else(|e| Ok(u64::from(e.0)), |_| Err(Status::PROTOCOL.into()));
     }
     if command == max - 7 {
-        return ok(ctx.command(HostOp::ServiceStop(address("members")?.bits())))
-            .map_err(Into::into);
+        return Ok(address("members")?.bits());
     }
     if command == max - 8 {
-        return Ok(ctx.call(CMD, address("echo")?, Word(11), 1000, 8)?.await?.0);
+        let echo = address("echo")?;
+        let result = ctx.call(CMD, echo, Word(11), 1000, 8)?.await?.0;
+        log(
+            ctx,
+            &format!(
+                "probe-local boot={} echo={} result={result}",
+                ctx.boot(),
+                echo.bits()
+            ),
+        );
+        return Ok(result);
     }
-    let target = if command >= max - 12 {
-        let m = RpcMethod::call(ace_role_cluster::resolve::<Selected>(), Direction::Send);
-        let r = ctx
-            .call(
-                m,
-                address("members")?,
-                ace_role_cluster::Resolve {
-                    node,
-                    alias: if command == max - 12 {
-                        "caller"
-                    } else {
-                        "echo"
-                    }
-                    .into(),
-                },
-                1500,
-                1024,
-            )?
+    let resolve_barrier = command == max - 13;
+    let budget = if resolve_barrier {
+        750
+    } else if command == max - 4 {
+        250
+    } else {
+        1500
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
+    let via_name = command >= max - 13;
+    if command == max - 2 {
+        return send_to(
+            ctx,
+            address("members")?,
+            node,
+            "echo",
+            ONEWAY,
+            input(9),
+            deadline,
+        )
+        .await
+        .map(ServiceAddress::bits);
+    }
+    let target = if via_name {
+        let mut lookup = std::pin::pin!(resolve_on(
+            ctx,
+            address("members")?,
+            node,
+            if command == max - 12 {
+                "caller"
+            } else {
+                "echo"
+            },
+            deadline,
+        ));
+        if resolve_barrier {
+            // 对端由回环脚本暂停。先实提交 Resolve；原 timer 到点后才通知脚本恢复它。
+            poll_fn(|cx| {
+                Poll::Ready(if lookup.as_mut().poll(cx).is_pending() {
+                    Ok(())
+                } else {
+                    Err(Status::PROTOCOL)
+                })
+            })
             .await?;
-        ServiceAddress::try_from(r.address).map_err(|_| Status::PROTOCOL)?
+            const HELD_MS: u64 = 100;
+            ctx.timer(HELD_MS, 0)?.tick().await?;
+            log(
+                ctx,
+                &format!("resolve-held node={node} budget={budget} held_ms={HELD_MS}"),
+            );
+        }
+        lookup.await?
     } else {
         ServiceAddress::try_from(word).map_err(|_| Status::PROTOCOL)?
     };
     if command == max || command == max - 12 {
-        return Ok(target.bits());
-    }
-    if command == max - 2 {
-        ctx.send(ONEWAY, target, input(9))?;
         return Ok(target.bits());
     }
     if command == max - 9 || command == max - 10 {
@@ -781,24 +1081,27 @@ async fn peer_probe<const C: bool>(ctx: &Context, word: u64) -> Result<u64, Type
         let n = Counted::encode_into(&input(27), &mut b, &mut [0; 4096], Limits::default())
             .map_err(TypedRpcError::Codec)?;
         let r = ctx
-            .raw_call(Outbound {
-                destination: target.bits(),
-                wire: sample(if command == max - 9 { 106 } else { 101 }, C)
-                    .descriptor()
-                    .wire,
-                timeout_ms: 1500,
-                entry: Entry::Player {
-                    push_session: std::num::NonZeroU64::new(71).into(),
+            .raw_call_until(
+                Outbound {
+                    destination: target.bits(),
+                    wire: sample(if command == max - 9 { 106 } else { 101 }, C)
+                        .descriptor()
+                        .wire,
+                    timeout_ms: 1500,
+                    entry: Entry::Player {
+                        push_session: std::num::NonZeroU64::new(71).into(),
+                    },
+                    body: Body {
+                        representation: Representation::Bytes,
+                        bytes: b[..n].into(),
+                    },
+                    reply: ReplyBudget {
+                        representation: Representation::Bytes,
+                        ceiling: 1024,
+                    },
                 },
-                body: Body {
-                    representation: Representation::Bytes,
-                    bytes: b[..n].into(),
-                },
-                reply: ReplyBudget {
-                    representation: Representation::Bytes,
-                    ceiling: 1024,
-                },
-            })?
+                deadline,
+            )?
             .await?;
         return Ok(Counted::decode(&r, Limits::default())
             .map_err(TypedRpcError::Codec)?
@@ -807,11 +1110,11 @@ async fn peer_probe<const C: bool>(ctx: &Context, word: u64) -> Result<u64, Type
     let held = command == max - 3 || command == max - 4;
     let (en, de) = (ENCODE.load(Relaxed), DECODE.load(Relaxed));
     let r = ctx
-        .call(
+        .call_until(
             sample(101, C),
             target,
             input(if held { 9000 } else { 27 }),
-            if command == max - 4 { 250 } else { 2000 },
+            deadline,
             if command == max - 11 { 0 } else { 1024 },
         )?
         .await?;
@@ -827,6 +1130,54 @@ async fn peer_probe<const C: bool>(ctx: &Context, word: u64) -> Result<u64, Type
     );
     Ok(r.id)
 }
+// 只在已经持 SDK 与 Cluster 声明的调用侧组合原 Resolve 和精确提交。
+async fn resolve_on(
+    ctx: &Context,
+    cluster: ServiceAddress,
+    node: u16,
+    alias: &str,
+    until: std::time::Instant,
+) -> Result<ServiceAddress, TypedRpcError> {
+    let node = std::num::NonZeroU16::new(node).ok_or(Status::PROTOCOL)?;
+    let method = RpcMethod::call(ace_role_cluster::resolve::<Selected>(), Direction::Send);
+    let r = ctx
+        .call_until(
+            method,
+            cluster,
+            ace_role_cluster::Resolve {
+                node: node.get(),
+                alias: alias.into(),
+            },
+            until,
+            1024,
+        )?
+        .await?;
+    let target = ServiceAddress::try_from(r.address).map_err(|_| Status::PROTOCOL)?;
+    if target.node() != node {
+        return Err(Status::PROTOCOL.into());
+    }
+    Ok(target)
+}
+async fn send_to<Q>(
+    ctx: &Context,
+    cluster: ServiceAddress,
+    node: u16,
+    alias: &str,
+    method: RpcMethod<Q, NoReply>,
+    value: Q,
+    until: std::time::Instant,
+) -> Result<ServiceAddress, TypedRpcError> {
+    let target = resolve_on(ctx, cluster, node, alias, until).await?;
+    if until
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        == 0
+    {
+        return Err(Status::TIMEOUT.into());
+    }
+    ctx.send(method, target, value)?;
+    Ok(target)
+}
 impl<const C: bool> Drop for Fixture<C> {
     fn drop(&mut self) {
         log(&self.ctx, "destroy");
@@ -839,23 +1190,40 @@ enum NoticeGate {
     FaultBeforeTake,
     FaultAfterTake,
 }
-struct Receiver<const C: bool> {
+/// 两份独立库的实际外层状态；启动专用构造与原根均使用此类型。
+pub struct Receiver<const C: bool> {
     actor: Actor<Fixture<C>>,
     ctx: Context,
     gate: NoticeGate,
     fault_on_cleanup: bool,
     measure: bool,
+    deadline_sender: bool,
 }
-impl<const C: bool> Service for Receiver<C> {
-    const DESCRIPTOR: Descriptor = Fixture::<C>::DESCRIPTOR;
-    fn create(ctx: Context, config: &[u8]) -> Result<Self, Status> {
-        Ok(Self {
-            actor: Actor::create(ctx.clone(), config)?,
+impl<const C: bool> Receiver<C> {
+    fn from_actor(ctx: Context, config: &[u8], actor: Actor<Fixture<C>>) -> Self {
+        Self {
+            actor,
             ctx,
             gate: NoticeGate::Open,
             fault_on_cleanup: config == b"fault-cleanup",
             measure: config.starts_with(b"measure-"),
-        })
+            deadline_sender: config == b"deadline-sender",
+        }
+    }
+}
+impl<const C: bool> Service for Receiver<C> {
+    const DESCRIPTOR: Descriptor = Fixture::<C>::DESCRIPTOR;
+    fn create(ctx: Context, config: &[u8]) -> Result<Self, Status> {
+        let actor = Actor::create(ctx.clone(), config)?;
+        Ok(Self::from_actor(ctx, mode(config)?.as_bytes(), actor))
+    }
+    fn create_with_startup_input(
+        ctx: Context,
+        config: &[u8],
+        input: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Self, Status> {
+        let actor = Actor::create_with_startup_input(ctx.clone(), config, input)?;
+        Ok(Self::from_actor(ctx, mode(config)?.as_bytes(), actor))
     }
     fn on_message(&mut self, m: Message<'_>, slot: &mut LocalSlot) -> Status {
         let command = (m.request.wire == CMD.descriptor().wire)
@@ -869,8 +1237,17 @@ impl<const C: bool> Service for Receiver<C> {
                     .map(u64::from_le_bytes)
             })
             .flatten();
+        if command == Some(64) {
+            log(
+                &self.ctx,
+                &format!("deadline-native {}", m.request.timeout_ms),
+            );
+        }
         let r = self.actor.on_message(m, slot);
         if r == Status::OK {
+            if command == Some(65) {
+                log(&self.ctx, "deadline-accepted-held");
+            }
             match command {
                 Some(42) => self.gate = NoticeGate::Busy,
                 Some(43) => self.gate = NoticeGate::Open,
@@ -882,6 +1259,18 @@ impl<const C: bool> Service for Receiver<C> {
         r
     }
     fn on_control(&mut self, op: Control<'_>, slot: &mut LocalSlot) -> Progress {
+        if self.deadline_sender
+            && let Control::Event(Event::Completion { pending, reply, .. }) = &op
+        {
+            let status = match reply {
+                Reply::Error(e) => *e,
+                Reply::Success(_) => Status::OK,
+            };
+            log(
+                &self.ctx,
+                &format!("deadline-completion {pending} {}", status.0),
+            );
+        }
         if let Control::Event(e) = &op {
             if let NoticeGate::Busy = self.gate {
                 let label = match e {

@@ -19,6 +19,9 @@ struct Settings {
     seed: u16,
     seed_endpoint: SocketAddr,
     ports: [u16; 2],
+    /// 固定双机：只接受对端发起的 TCP，不反拨确认，也不常规拨号。
+    #[serde(default)]
+    inbound_only: bool,
     #[serde(default = "members")]
     max_members: usize,
     #[serde(default = "heartbeat")]
@@ -64,6 +67,8 @@ impl Settings {
             || !local.endpoint.parse().is_ok_and(|a| self.endpoint(a))
             || (self.seed == local.node && self.seed_endpoint.to_string() != local.endpoint)
             || !(1..=256).contains(&self.max_members)
+            // 单端发起只用于固定的两个节点：未反拨验证的端点不会进入第三个成员的目录。
+            || self.inbound_only && (self.seed != local.node || self.max_members != 2)
             || !(25..=10_000).contains(&self.heartbeat_ms)
             || !(self.heartbeat_ms * 3..=120_000).contains(&self.lease_ms)
             || !(self.heartbeat_ms..=60_000).contains(&self.retry_max_ms)
@@ -221,19 +226,9 @@ impl<C: cluster::ClusterCodec> Directory<C> {
         self.ctx
             .peer_send_control(h, native_wire(m.wire()), &self.output[..n])
     }
-    fn begin(&mut self) -> Result<(), Status> {
+    fn begin(&mut self, targets: StartupTargets<'_>) -> Result<(), Status> {
         if let Some(name) = &self.cfg.leave_with {
-            let r = self
-                .ctx
-                .command(HostOp::ResolvePrepared(name.as_str().into()));
-            if r.status != Status::OK {
-                return Err(r.status);
-            }
-            let r = self.ctx.command(HostOp::ServiceSubscribe(r.value));
-            if r.status != Status::OK {
-                return Err(r.status);
-            }
-            self.leave_token = Some(r.value);
+            self.leave_token = Some(self.ctx.subscribe(targets.get(name)?)?);
         }
         self.listen = Some(self.ctx.peer_listen(&self.local.endpoint)?);
         let r = self.ctx.command(HostOp::TimerSet(
@@ -382,9 +377,11 @@ impl<C: cluster::ClusterCodec> Directory<C> {
                 return Err(Status::TOO_SMALL);
             }
             self.claims.insert(p.h.id, m.clone());
-            // 入站源端口是临时端口。首次发布前由实际 peer_connect 对声明端点执行部署 ACL，
-            // 再由该反向 TCP 的固定握手和 Join 确认完整声明；未证实的入站声明不先登记。
-            if !p.dialed {
+            // 常规多节点：入站源端口是临时端口，首次发布前由实际 peer_connect 对声明端点
+            // 执行部署 ACL，再由该反向 TCP 的固定握手和 Join 确认完整声明；未证实的入站
+            // 声明不先登记。固定双机只允许对端发起 TCP：改为在原入站连接上核对观测来源
+            // IP、Hello 的节点/boot、Join 声明及 peer_admit 许可后准入，并在同一连接双向 RPC。
+            if !p.dialed && !self.cfg.inbound_only {
                 if !self.checks.contains_key(&p.h.id) {
                     let h = self.ctx.peer_connect(&m.endpoint, m.node)?;
                     self.checks.insert(p.h.id, h);
@@ -631,6 +628,11 @@ impl<C: cluster::ClusterCodec> Directory<C> {
         }
     }
     fn dial(&mut self, node: u16, endpoint: &str, now: Instant) {
+        // 固定双机成员的可拨端点未经反拨验证，不能作为拨号目标；
+        // 重连由发起端按 seed 端点有界重试。
+        if self.cfg.inbound_only {
+            return;
+        }
         let retry = self.retries.entry(node).or_insert(Retry {
             next: now,
             delay: self.cfg.heartbeat_ms,
@@ -802,8 +804,8 @@ impl<C: cluster::ClusterCodec> Directory<C> {
             _ => None,
         };
         match op {
-            Control::Prepare => self.begin().err().unwrap_or(Status::PENDING),
-            Control::Start if self.joined => Status::OK,
+            Control::Prepare(targets) => self.begin(targets).err().unwrap_or(Status::PENDING),
+            Control::Start(_) if self.joined => Status::OK,
             Control::LifecyclePoll(LifecycleAction::Prepare, _) => {
                 self.startup_error.unwrap_or(if self.joined && self.bound {
                     Status::OK
@@ -874,5 +876,38 @@ mod tests {
         assert!(newer.can_replace(preferred));
         assert!(!preferred.can_replace(newer));
         assert!(!Candidate { boot: 6, ..newer }.can_replace(preferred));
+    }
+    #[test]
+    fn inbound_only_belongs_to_the_fixed_two_node_seed() {
+        let local = Member {
+            node: 1,
+            boot: 9,
+            endpoint: "127.0.0.1:8921".into(),
+            cluster: (1 << 48) | 9,
+        };
+        let settings = |seed, max_members, inbound_only| Settings {
+            seed,
+            seed_endpoint: "127.0.0.1:8921".parse().unwrap(),
+            ports: [8921, 8922],
+            inbound_only,
+            max_members,
+            heartbeat_ms: 250,
+            lease_ms: 3000,
+            retry_max_ms: 2000,
+            snapshot_bytes: 16384,
+            notify_fanout: 8,
+            leave_with: None,
+        };
+        let cap = 1 << 20;
+        assert!(settings(1, 2, true).validate(&local, cap).is_ok());
+        assert_eq!(
+            settings(1, 3, true).validate(&local, cap),
+            Err(Status::PROTOCOL)
+        );
+        assert_eq!(
+            settings(2, 2, true).validate(&local, cap),
+            Err(Status::PROTOCOL)
+        );
+        assert!(settings(2, 32, false).validate(&local, cap).is_ok());
     }
 }

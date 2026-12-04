@@ -1,0 +1,33 @@
+# 只离线装载 I 的四个原槽。不启 peer、Gate、HTTP 或 PG。
+revision = 1
+node = 21001
+sequence_block = 256
+libraries = ["ace_fixture_bootstrap", "ace_service_api", "ace_fixture_player"]
+bootstrap = "ace_fixture_bootstrap"
+[budgets]
+instances = 16
+workers = 2
+mailbox_entries = 256
+task_slots = 64
+control_slots = 64
+polls_per_turn = 32
+payload_bytes = 16777216
+timeout_ms = 30000
+
+[a-app]
+implementation = "api"
+grants = {player_entry=true}
+mode = "a-app"
+
+[a-third]
+implementation = "api"
+grants = {player_entry=true}
+mode = "a-third"
+
+[a-admin]
+implementation = "api"
+mode = "a-admin"
+
+[a-kv]
+implementation = "example.player"
+mode = "p2-keyed-int-v1"

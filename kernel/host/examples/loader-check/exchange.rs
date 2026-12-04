@@ -50,15 +50,10 @@ pub(super) fn run(
     };
     // SAFETY: 沿用 loader-check 的受信启动库约束；只装载显式传入的本地策略夹具和 Cluster 薄库。
     let registry = unsafe { Implementations::load_startup(libraries) }?;
-    registry.check_bindings(&[("cluster", Some("cluster")), ("test.policy", None)])?;
     let cluster = registry
         .descriptors()
         .find(|d| d.implementation == "cluster")
         .ok_or("缺少 Cluster")?;
-    assert_eq!(
-        (cluster.roles[0].revision, cluster.roles[0].codec),
-        (1, f.wire.codec)
-    );
     let mut methods = cluster.methods.as_slice().iter();
     for (key, stage, call) in [
         (769, PeerAccess::Bootstrap, false),
@@ -97,8 +92,14 @@ pub(super) fn run(
     let mut actor = registry
         .create("test.policy", args, IngressGrants::default())
         .map_err(|s| format!("夹具 create：{s:?}"))?;
-    assert_eq!(control(&mut actor, Control::Prepare), Status::OK);
-    assert_eq!(control(&mut actor, Control::Start), Status::OK);
+    assert_eq!(
+        control(&mut actor, Control::Prepare(StartupTargets::EMPTY)),
+        Status::OK
+    );
+    assert_eq!(
+        control(&mut actor, Control::Start(StartupTargets::EMPTY)),
+        Status::OK
+    );
     actor.publish().expect("测试实例完成 Start");
     let wire = WireContract {
         key: f.wire.key,

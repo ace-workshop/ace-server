@@ -1,8 +1,12 @@
 //! 一次节点关闭共用一个单调时钟。独立的进程期限不依赖插件、账本锁或 Tokio worker 返回。
 use super::*;
-use crate::config::ShutdownConfig;
 use nix::sys::signal::{SigSet, Signal};
-use std::{io::Read, sync::mpsc, thread, time::Instant as Clock};
+use std::{
+    io::{self, Read, Write},
+    sync::mpsc,
+    thread,
+    time::Instant as Clock,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StopStage {
@@ -13,28 +17,34 @@ pub(super) enum StopStage {
 pub(super) struct Shutdown {
     pub(super) stage: watch::Sender<StopStage>,
     pub(super) core: OnceLock<Weak<Core>>,
+    pub(super) log: Arc<logging::Log>,
     start: OnceLock<Clock>,
     finished: Mutex<Option<mpsc::Sender<()>>>,
     cancel_after: Duration,
     timeout: Duration,
 }
 impl Shutdown {
-    pub(super) fn new(config: &ShutdownConfig) -> Arc<Self> {
-        Arc::new(Self {
+    pub(super) fn new(m: &Manifest) -> Result<Arc<Self>, StartError> {
+        m.validate().map_err(StartError::Config)?;
+        Ok(Arc::new(Self {
             stage: watch::channel(StopStage::Open).0,
             core: OnceLock::new(),
+            log: Arc::new(logging::Log::start(m.budgets).map_err(StartError::Runtime)?),
             start: OnceLock::new(),
             finished: Mutex::new(None),
-            cancel_after: Duration::from_millis(config.cancel_after_ms),
-            timeout: Duration::from_millis(config.timeout_ms),
-        })
+            cancel_after: Duration::from_millis(m.shutdown.cancel_after_ms),
+            timeout: Duration::from_millis(m.shutdown.timeout_ms),
+        }))
     }
-    fn request(&self) -> Clock {
+    pub(super) fn request(&self, signal: bool) -> Clock {
         let start = *self.start.get_or_init(|| {
             let start = Clock::now();
             let (cancel, hard) = (start + self.cancel_after, start + self.timeout);
             let (tx, rx) = mpsc::channel();
             *lock(&self.finished) = Some(tx);
+            if signal {
+                self.log.control(format_args!("shutdown trigger=SIGTERM"));
+            }
             self.stage.send_replace(StopStage::Closing);
             let events = self.stage.clone();
             thread::Builder::new()
@@ -48,6 +58,7 @@ impl Shutdown {
                         events.send_replace(StopStage::Fault);
                         if expired(hard) {
                             // 不取宿主/输出锁，不并发析构正在运行的 native 回调。
+                            // 若只剩停滞的日志刷新，也不续期或报告正常退出。
                             std::process::abort();
                         }
                     }
@@ -60,6 +71,11 @@ impl Shutdown {
             lock(&core.state).close_entry();
         }
         start
+    }
+    fn flush(&self) -> io::Result<()> {
+        let result = self.log.close();
+        lock(&self.finished).take();
+        result
     }
 }
 impl State {
@@ -80,11 +96,22 @@ impl State {
 }
 impl Node {
     pub(super) fn finish(&mut self) -> Result<(), Status> {
+        if self.rt.is_none() {
+            return Ok(());
+        }
+        let result = self.finish_runtime();
+        if let Err(e) = result {
+            self.core.log.control(format_args!("节点析构：{e:?}"));
+        }
+        result.and(self.shutdown.flush().map_err(|_| Status::FAULTED))
+    }
+    fn finish_runtime(&mut self) -> Result<(), Status> {
         let Some(rt) = self.rt.take() else {
             return Ok(());
         };
         let ordered = self.started || *self.shutdown.stage.borrow() != StopStage::Open;
-        let start = self.shutdown.request();
+        let start = self.shutdown.request(false);
+        let log = &self.core.log;
         let mut stage = self.shutdown.stage.subscribe();
         let (mut records, pending) = {
             let s = lock(&self.core.state);
@@ -104,16 +131,16 @@ impl Node {
             (records, s.pending.len())
         };
         records.sort_unstable_by_key(|r| (r.0, r.1));
-        eprintln!(
+        log.control(format_args!(
             "shutdown entry=closed ready=false actors={} pending={pending}",
             records.len()
-        );
+        ));
         let mut forced = false;
         let mut faulted = false;
         for (_, std::cmp::Reverse(key), alias, rx, _) in &mut records {
             let name = alias.as_deref().unwrap_or("-");
+            log.control(format_args!("shutdown stop alias={name:?} key={key}"));
             lock(&self.core.state).stop(*key, Status::STOPPED);
-            eprintln!("shutdown stop alias={name:?} key={key}");
             let gone = |p: &Phase| matches!(p, Phase::Gone(_));
             let phase = rt
                 .block_on(async {
@@ -124,7 +151,7 @@ impl Node {
                             r = rx.wait_for(gone) => return r.map(|p| *p),
                         }
                         forced = true;
-                        eprintln!("shutdown deadline=fault cancel=all");
+                        log.control(format_args!("shutdown deadline=fault cancel=all"));
                         let mut s = lock(&self.core.state);
                         for k in s.actors.keys().copied().collect::<Vec<_>>() {
                             s.stop(k, Status::FAULTED);
@@ -134,13 +161,16 @@ impl Node {
                 })
                 .unwrap_or_else(|_| std::process::abort());
             faulted |= phase == Phase::Gone(Status::FAULTED);
-            eprintln!("shutdown gone alias={name:?} key={key} phase={phase:?}");
+            log.control(format_args!(
+                "shutdown gone alias={name:?} key={key} phase={phase:?}"
+            ));
         }
         // 所有实例的 Gone 都在 Cancel、回收和 destroy 之后。此时只可能剩管理端口的已完成出口。
         {
             let mut s = lock(&self.core.state);
             s.ports.clear();
-            if !s.actors.is_empty()
+            if !s.net.reclaimed()
+                || !s.actors.is_empty()
                 || !s.pending.is_empty()
                 || !s.tickets.is_empty()
                 || records.iter().any(|r| r.4.used() != 0)
@@ -150,8 +180,9 @@ impl Node {
         }
         drop(rt);
         let forced = forced || start.elapsed() >= self.shutdown.cancel_after;
-        eprintln!("shutdown runtime=closed pending=0 actors=0 forced={forced}");
-        lock(&self.shutdown.finished).take();
+        log.control(format_args!(
+            "shutdown runtime=closed pending=0 actors=0 forced={forced} listeners=0"
+        ));
         if forced {
             Err(Status::TIMEOUT)
         } else if faulted {
@@ -168,9 +199,8 @@ impl Drop for Node {
         }
         // 管理对象意外在另一 Tokio 上析构时，不能嵌套 block_on 或从异步上下文 drop Runtime。
         let mut finish = || {
-            if let Err(e) = self.finish() {
-                eprintln!("节点析构：{e:?}");
-            }
+            // finish 已在同一序列报告收尾原因，不能再从析构线程写阻塞的输出。
+            let _ = self.finish();
         };
         if Handle::try_current().is_ok() {
             thread::scope(|s| {
@@ -193,49 +223,93 @@ impl Drop for Node {
 /// # Errors
 /// 装载、配置、身份、初始化、信号或标准输入失败均报错；超过协作收尾期限不报告正常退出。
 pub unsafe fn run_manifest(m: &Manifest, dir: &Path, ids: &Path) -> Result<(), StartError> {
-    let clock = Shutdown::new(&m.shutdown);
+    // SAFETY: 继承本入口的专用进程及受信库约束，不开启额外交接。
+    unsafe { run_manifest_deployed(m, dir, ids, None) }
+}
+/// 运行同一清单，显式部署时仅在本次成功发布后输出原启动槽的实表。
+/// # Safety
+/// 与 [`run_manifest`] 的信号、进程及库约束相同；接收私有输入的库只能复制自己 create 当次借用的读端。
+/// # Errors
+/// 除正常启动／收尾错误，部署槽或输出无效也关闭本次节点并报错。
+pub unsafe fn run_manifest_deployed(
+    m: &Manifest,
+    dir: &Path,
+    ids: &Path,
+    deployment: Option<Deployment>,
+) -> Result<(), StartError> {
     let mut signals = SigSet::empty();
     signals.add(Signal::SIGTERM);
-    // 在 dlopen、身份 I/O 和 worker 创建之前屏蔽。随后所有线程继承，由一个普通线程 sigwait。
-    signals
+    // 在 dlopen、身份 I/O 和所有线程（含日志输出）创建前屏蔽，由一个普通线程 sigwait。
+    let clock = match signals
         .thread_block()
-        .map_err(|e| StartError::Runtime(e.into()))?;
-    let signal = clock.clone();
-    thread::Builder::new()
-        .name("sigterm".into())
-        .spawn(move || {
-            loop {
-                match signals.wait() {
-                    Ok(Signal::SIGTERM) => break,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    _ => std::process::abort(),
+        .map_err(|e| StartError::Runtime(e.into()))
+        .and_then(|()| Shutdown::new(m))
+    {
+        Ok(clock) => clock,
+        Err(e) => {
+            // 此时没有已启动的节点或日志线程；保留命令的启动错误，stderr 本身可能不可用。
+            let _ = writeln!(io::stderr(), "Error: {e:?}");
+            return Err(e);
+        }
+    };
+    let signal = Arc::downgrade(&clock);
+    let result = (|| {
+        thread::Builder::new()
+            .name("sigterm".into())
+            .spawn(move || {
+                loop {
+                    match signals.wait() {
+                        Ok(Signal::SIGTERM) => break,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        _ => std::process::abort(),
+                    }
                 }
-            }
-            signal.request();
-            eprintln!("shutdown trigger=SIGTERM");
-        })
-        .map_err(StartError::Runtime)?;
-    // SAFETY: 调用方保证启动目录和所有 native 库受信，装载后仍由唯一 driver 持有实例。
-    let libs = unsafe { Implementations::load_startup(&m.library_paths(dir)) }
-        .map_err(|e| StartError::Config(ConfigError::Library(e)))?;
-    let mut node = Node::new(m, libs, ids, clock.clone())?;
-    let mut stop = clock.stage.subscribe();
-    let result = match node.start_manifest(m) {
-        Ok(()) => {
+                if let Some(clock) = signal.upgrade() {
+                    clock.request(true);
+                }
+            })
+            .map_err(StartError::Runtime)?;
+        // SAFETY: 调用方保证启动目录和所有 native 库受信，装载后仍由唯一 driver 持有实例。
+        let libs = unsafe { Implementations::load_startup(&m.library_paths(dir)) }
+            .map_err(|e| StartError::Config(ConfigError::Library(e)))?;
+        let mut node = Node::new(m, libs, ids, clock.clone())?;
+        let result = wait_for_stop(&mut node, m, deployment);
+        let cleanup = node.finish_runtime().map_err(StartError::Instance);
+        result.and(cleanup)
+    })();
+    // 连启动失败的最终诊断也经这条序列；CLI 不可在解除硬期限后再次写 stderr。
+    clock.request(false);
+    if let Err(e) = &result {
+        clock.log.control(format_args!("Error: {e:?}"));
+    }
+    result.and(clock.flush().map_err(StartError::Runtime))
+}
+
+fn wait_for_stop(
+    node: &mut Node,
+    m: &Manifest,
+    deployment: Option<Deployment>,
+) -> Result<(), StartError> {
+    let mut stop = node.shutdown.stage.subscribe();
+    match node.start_manifest(m, deployment) {
+        Ok(output) => {
             node.started = true;
             if *stop.borrow() != StopStage::Open {
-                return node.finish().map_err(StartError::Instance);
+                return Ok(());
             }
-            println!(
+            if let Some((deploy, table)) = output {
+                deploy.publish(table).map_err(StartError::Runtime)?;
+            }
+            node.core.log.ready(format_args!(
                 "清单实例已发布；SIGTERM 停止，stdin_stop={}",
                 m.shutdown.stdin_stop
-            );
+            ));
             if !m.shutdown.stdin_stop {
                 node.core
                     .rt
                     .block_on(stop.wait_for(|p| *p != StopStage::Open))
                     .unwrap_or_else(|_| std::process::abort());
-                return node.finish().map_err(StartError::Instance);
+                return Ok(());
             }
             // 不把阻塞的终端放进 Tokio blocking 池，否则关 runtime 仍会等它。只供此进程命令使用。
             let (tx, input) = tokio::sync::oneshot::channel();
@@ -254,11 +328,69 @@ pub unsafe fn run_manifest(m: &Manifest, dir: &Path, ids: &Path) -> Result<(), S
             })
         }
         Err(Status::STOPPED) if *stop.borrow() != StopStage::Open => {
-            eprintln!("shutdown startup=interrupted");
+            node.core
+                .log
+                .control(format_args!("shutdown startup=interrupted"));
             Ok(())
         }
         Err(e) => Err(StartError::Instance(e)),
-    };
-    node.finish().map_err(StartError::Instance)?;
-    result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    struct HeldWriter(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Write for HeldWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(2)).unwrap_err();
+            Err(io::ErrorKind::TimedOut.into()) // 负对照失去硬期限时，子进程仍能自行退出。
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_stalled_log_drain_cannot_extend_the_original_hard_deadline() {
+        const CHILD: &str = "ACE_TEST_STALLED_LOG_DRAIN";
+        const MARKER: &str = "writer held before shutdown";
+        if std::env::var_os(CHILD).is_some() {
+            let (entered, writing) = mpsc::channel();
+            let (_release, paused) = mpsc::channel();
+            let clock = Shutdown {
+                stage: watch::channel(StopStage::Open).0,
+                core: OnceLock::new(),
+                log: Arc::new(
+                    logging::Log::spawn(1, 0, 1, io::sink(), HeldWriter(entered, paused)).unwrap(),
+                ),
+                start: OnceLock::new(),
+                finished: Mutex::new(None),
+                cancel_after: Duration::from_millis(60),
+                timeout: Duration::from_millis(220),
+            };
+            clock.log.diagnostic(format_args!("synthetic record"));
+            writing.recv_timeout(Duration::from_secs(5)).unwrap();
+            println!("{MARKER}");
+            let start = clock.request(false);
+            assert_eq!(clock.request(false), start);
+            drop(clock.flush());
+            std::process::exit(2); // 仅原硬期限线程的 SIGABRT 算通过。
+        }
+        let out = Command::new("sh")
+            .args(["-c", "ulimit -c 0; exec \"$@\"", "stalled-log-drain"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime::shutdown::tests::shutdown_stalled_log_drain_cannot_extend_the_original_hard_deadline", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(MARKER),
+            "{out:?}"
+        );
+        assert_eq!(out.status.signal(), Some(Signal::SIGABRT as i32), "{out:?}");
+    }
 }

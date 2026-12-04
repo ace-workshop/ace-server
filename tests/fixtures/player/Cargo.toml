@@ -14,8 +14,12 @@ crate-type = ["cdylib"]
 [features]
 default = ["codec_ace"]
 codec_ace = ["ace-server-sdk/codec_ace", "ace-example-protocol/codec_ace", "ace-role-gateway/codec_ace", "ace-role-watchdog/codec_ace"]
+api-entry = ["codec_ace", "dep:ace-api", "dep:ace-fixture-model"]
+pgsql = ["api-entry", "ace-api/pgsql"]
+mac-pg-witness = ["pgsql"]
 
 [dependencies]
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 abi_stable.workspace = true
 ace-net-proto.workspace = true
 ace-server-sdk.workspace = true
@@ -23,3 +27,6 @@ ace-example-protocol = { path = "../../../protocols/example", default-features =
 ace-role-gateway = { path = "../../../services/gateway/protocol", default-features = false, features = ["local"] }
 ace-role-watchdog = { path = "../../../services/watchdog/protocol", default-features = false }
 ace-fixture-codec = { path = "../codec", features = ["player"] }
+
+ace-api = { path = "../../../services/api", optional = true }
+ace-fixture-model = { path = "../model", default-features = false, features = ["api-entry"], optional = true }

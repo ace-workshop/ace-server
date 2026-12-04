@@ -60,6 +60,9 @@ impl Port {
             socket,
         }
     }
+    pub(super) fn is_peer(&self) -> bool {
+        self.socket.is_some()
+    }
     pub(super) fn push(
         &mut self,
         source: u64,
@@ -132,7 +135,7 @@ impl ReplyPort {
     pub fn request(&self, r: InboundCall<'_>) -> Result<(), Status> {
         let core = self.core.upgrade().ok_or(Status::STOPPED)?;
         let mut s = lock(&core.state);
-        core.inbound(&mut s, self.key, r, Entry::Service)
+        core.inbound(&mut s, self.key, r, Entry::Service, None)
     }
     /// 取走一个出口结果并让等待中的回复有机会重试；同一 token 的提示合并。
     pub fn try_recv(&self) -> Option<PortReply> {
@@ -244,6 +247,7 @@ impl State {
             })
             .collect::<Vec<_>>();
         for id in ids {
+            self.cancel_delivery(id);
             let p = self.pending.get_mut(&id).expect("已在本锁内筛选");
             if p.write != WriteInterest::None {
                 p.stage = rpc::Stage::Expired;
@@ -265,6 +269,7 @@ impl Core {
         port: u64,
         r: InboundCall<'_>,
         entry: Entry,
+        received_deadline: Option<Instant>,
     ) -> Result<(), Status> {
         let p = s.ports.get(&port).ok_or(Status::STOPPED)?;
         if s.closing {
@@ -296,7 +301,14 @@ impl Core {
         {
             return Err(Status::BUSY);
         }
-        let deadline = Instant::now() + self.duration(r.timeout_ms)?;
+        let now = Instant::now();
+        let deadline = if let Some(deadline) = received_deadline {
+            rpc::remaining_ms(deadline, now).ok_or(Status::TIMEOUT)?;
+            deadline
+        } else {
+            // 本机 ReplyPort 在原接纳点起算；peer 则沿用开始读帧时锚定的期限。
+            now + self.duration(r.timeout_ms)?
+        };
         let reply = ReplyBudget {
             representation: Representation::Bytes,
             ceiling: r.max_response_bytes,
@@ -318,7 +330,6 @@ impl Core {
                 wire: r.wire,
                 entry,
                 reply,
-                timeout: r.timeout_ms,
                 payload: Payload::queued(
                     Body {
                         representation: Representation::Bytes,
@@ -335,6 +346,7 @@ impl Core {
         s.pending.insert(
             token,
             rpc::Pending {
+                guarded_child: None,
                 caller: rpc::Caller::Port {
                     key: port,
                     source: r.source.bits(),

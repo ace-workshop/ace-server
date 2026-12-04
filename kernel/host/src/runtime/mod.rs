@@ -1,5 +1,8 @@
 //! 本地节点运行时。唯一 driver 持有插件指针；所有接纳、票据和终态共用宿主账本。
+mod bootstrap;
+mod deployment;
 mod driver;
+mod logging;
 #[cfg(test)]
 mod measurements;
 mod network;
@@ -9,12 +12,13 @@ mod port;
 mod rpc;
 mod shutdown;
 mod startup_peer;
-pub use shutdown::run_manifest;
+pub use deployment::Deployment;
 use shutdown::{Shutdown, StopStage};
+pub use shutdown::{run_manifest, run_manifest_deployed};
 #[cfg(test)]
 mod tests;
 use crate::{
-    config::{Budgets, ConfigError, IngressGrants, Kind, Manifest},
+    config::{Budgets, ConfigError, IngressGrants, Kind, Manifest, ServiceConfig},
     identity::{Identity, IdentityError},
     loader::{Implementations, Instance},
 };
@@ -48,7 +52,7 @@ pub enum StartError {
     Config(ConfigError),
     /// 身份目录不可用。
     Identity(IdentityError),
-    /// 多线程调度器构建失败。
+    /// 运行环境、调度器或宿主输出失败。
     Runtime(std::io::Error),
     /// 启动动作未成功，不发布节点。
     Instance(Status),
@@ -87,29 +91,30 @@ impl Phase {
         }
     }
 }
-#[derive(Clone)]
 struct Spec {
     implementation: &'static Descriptor,
-    role: Option<String>,
     alias: Option<String>,
     config: Vec<u8>,
+    startup_input: Option<std::fs::File>,
+    streams: Vec<crate::config::StreamEndpoint>,
+    guard_create_reply: bool,
     grants: IngressGrants,
-    manage: Vec<String>,
-    dependencies: Vec<String>,
 }
-impl Spec {
-    fn provides(&self, role: &Role) -> bool {
-        self.role.as_deref() == Some(role.name.as_str())
-            && self.implementation.roles.as_slice().iter().any(|r| {
-                r.name == role.name && r.revision == role.revision && r.codec == role.codec
-            })
-    }
+#[derive(Clone, Copy)]
+struct DeliveryGuard {
+    owner: u64,
+    reply: u64,
+    subscription: Option<u64>,
+    deadline: Instant,
 }
 struct Actor {
+    delivery: Option<DeliveryGuard>,
     spec: Spec,
     address: Option<ServiceAddress>,
     wake: u64,
     phase: watch::Sender<Phase>,
+    startup_slot: bool,
+    startup_targets: Vec<u64>,
     stop_rank: isize,
     goal: Option<Kind>,
     signal: Arc<Notify>,
@@ -118,6 +123,7 @@ struct Actor {
     queued: usize,
     ordinary: bool,
     net_capacity: bool,
+    stream_ops_left: u32,
     life_ready: bool,
     deadline: Option<Instant>,
     timers: BTreeMap<u64, Timer>,
@@ -204,6 +210,7 @@ impl State {
         ) {
             a.deadline = None;
         }
+        a.startup_targets.clear();
         self.change(key, phase);
         true
     }
@@ -237,6 +244,17 @@ impl State {
             for id in tickets {
                 self.abandon(id);
             }
+            if !self.actors[&key].spec.guard_create_reply {
+                return;
+            }
+            let children: Vec<_> = self
+                .actors
+                .iter()
+                .filter_map(|(&k, a)| a.delivery.is_some_and(|g| g.owner == key).then_some(k))
+                .collect();
+            for child in children {
+                self.stop(child, Status::STOPPED);
+            }
         }
     }
     fn abandon(&mut self, id: u64) {
@@ -244,7 +262,40 @@ impl State {
             self.stop(t.child, Status::STOPPED);
         }
     }
-    fn claim(&mut self, key: u64, id: u64) -> Result<u64, Status> {
+    fn subscribe(
+        &mut self,
+        key: u64,
+        dst: u64,
+        action: Option<LifecycleAction>,
+        limit: usize,
+    ) -> Result<u64, Status> {
+        let a = self.actor(key)?;
+        if let Some((&id, _)) = a.subs.iter().find(|(_, sub)| sub.target == dst) {
+            return Ok(id);
+        }
+        if a.subs.len() >= limit
+            || self
+                .actors
+                .values()
+                .flat_map(|a| a.subs.values())
+                .filter(|x| x.target == dst)
+                .count()
+                >= limit
+        {
+            return Err(Status::BUSY);
+        }
+        let id = self.ids.issue()?;
+        self.actor_mut(key)?.subs.insert(
+            id,
+            Subscription {
+                target: dst,
+                gone: false,
+                action,
+            },
+        );
+        Ok(id)
+    }
+    fn claim(&mut self, key: u64, id: u64, limit: usize) -> Result<u64, Status> {
         if self.closing {
             return Err(Status::STOPPED);
         }
@@ -265,7 +316,56 @@ impl State {
             self.abandon(id);
             return Err(Status::TIMEOUT);
         }
-        let address = self.publish(child)?;
+        let now = Instant::now();
+        if self.phase(child)? != Phase::AwaitingClaim {
+            let e = self.phase(child)?.ending().unwrap_or(Status::NOT_READY);
+            self.abandon(id);
+            return Err(e);
+        }
+        let mut guard = self.actor(child)?.delivery;
+        if let Some(g) = guard.as_mut() {
+            if g.deadline <= now
+                || !self.pending.get(&g.reply).is_some_and(|p| {
+                    p.callee == key
+                        && p.guarded_child == Some(child)
+                        && matches!(p.stage, rpc::Stage::Open)
+                })
+            {
+                self.abandon(id);
+                return Err(Status::TIMEOUT);
+            }
+            // 发布前已为此不可发现的精确目标保留真实 Gone 槽；失败仍由 ticket 作废。
+            let dst = self.actor(child)?.address.ok_or(Status::NOT_READY)?.bits();
+            #[cfg(test)]
+            let limit = if tests::REFUSE_CLAIM_SUB.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                0
+            } else {
+                limit
+            };
+            match self.subscribe(key, dst, None, limit) {
+                Ok(t) => g.subscription = Some(t),
+                Err(e) => {
+                    self.abandon(id);
+                    return Err(e);
+                }
+            }
+        }
+        let address = match self.publish(child) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(t) = guard.and_then(|g| g.subscription) {
+                    self.actor_mut(key)?.subs.remove(&t);
+                }
+                self.abandon(id);
+                return Err(e);
+            }
+        };
+        if let Some(g) = guard {
+            let a = self.actor_mut(child)?;
+            a.delivery = Some(g);
+            a.deadline = Some(g.deadline);
+        }
         self.tickets.remove(&id);
         Ok(address)
     }
@@ -295,7 +395,9 @@ impl State {
 }
 struct Core {
     state: Mutex<State>,
+    log: Arc<logging::Log>,
     registry: Implementations,
+    service_config: BTreeMap<String, ServiceConfig>,
     identity: Arc<Mutex<Identity>>,
     boot: u64,
     node: u16,
@@ -350,6 +452,7 @@ static HOST: HostApi = HostApi {
     invoke,
     wake,
     startup_peer_check: RSome(&startup_peer::API),
+    streams: RSome(&network::streams::API),
 };
 impl Core {
     fn duration(&self, ms: u64) -> Result<Duration, Status> {
@@ -359,11 +462,29 @@ impl Core {
             Ok(Duration::from_millis(ms))
         }
     }
-    fn descriptor(&self, name: &str) -> Result<&'static Descriptor, Status> {
-        self.registry
-            .descriptors()
-            .find(|d| d.implementation.as_str() == name)
-            .ok_or(Status::NOT_FOUND)
+    fn spec(&self, name: &str, original: bool) -> Result<Spec, Status> {
+        let config = self.service_config.get(name);
+        let implementation = config
+            .and_then(|c| c.implementation.as_deref())
+            .unwrap_or(name);
+        let descriptor = self
+            .registry
+            .descriptor(implementation)
+            .ok_or(Status::NOT_FOUND)?;
+        let alias = config.and_then(|c| c.alias.as_deref()).unwrap_or(name);
+        let protected = config.filter(|_| original);
+        Ok(Spec {
+            implementation: descriptor,
+            alias: Some(alias.into()),
+            config: config
+                .map(ServiceConfig::config_bytes)
+                .transpose()?
+                .unwrap_or_default(),
+            startup_input: None,
+            streams: protected.map_or_else(Vec::new, |e| e.streams.clone()),
+            guard_create_reply: protected.is_some_and(|e| e.guard_create_reply),
+            grants: protected.map(|e| e.grants).unwrap_or_default(),
+        })
     }
     fn reserve(
         self: &Arc<Self>,
@@ -388,9 +509,14 @@ impl Core {
         if let Some(alias) = &spec.alias {
             s.aliases.insert(alias.clone(), key);
         }
+        let stream_owner = !spec.streams.is_empty();
+        s.net.streams.reserve(&spec.streams);
         s.actors.insert(
             key,
             Actor {
+                delivery: None,
+                startup_slot: !dynamic,
+                startup_targets: Vec::new(),
                 stop_rank: if dynamic {
                     0
                 } else {
@@ -409,6 +535,7 @@ impl Core {
                 queued: 0,
                 ordinary: false,
                 net_capacity: false,
+                stream_ops_left: 0,
                 life_ready: false,
                 deadline: dynamic
                     .then(|| Instant::now() + Duration::from_millis(self.b.timeout_ms.get())),
@@ -418,7 +545,15 @@ impl Core {
             },
         );
         // 每个已占实例槽只有一个任务；实例从账本移除前 driver 必须已经 destroy。
-        let driver = driver::run(self.clone(), key);
+        let core = self.clone();
+        let driver = async move {
+            let run = driver::run(core, key);
+            if stream_owner {
+                network::streams::OWNER.scope(key, run).await
+            } else {
+                run.await
+            }
+        };
         #[cfg(test)]
         if s.actors[&key].spec.alias.as_deref() == Some("handoff") && tests::enabled() {
             self.rt.spawn(tests::handoff(driver));
@@ -433,29 +568,52 @@ impl Core {
         op: HostOp<'_>,
         slot: &mut LocalSlot,
     ) -> Result<HostResult, Status> {
+        let started = matches!(op, HostOp::Request(_)).then(Instant::now);
         op.validate(slot)?;
         match op {
             HostOp::Select(dst, wire, mode) => {
                 let (_, _, paths) = self.select(key, dst, wire, mode)?;
+                #[cfg(test)]
+                tests::selected(key, dst, wire.key);
                 return Ok(HostResult { paths, ..value(0) });
             }
-            HostOp::Send(r) | HostOp::Request(r) => return self.submit(key, r, slot).map(value),
+            HostOp::Send(r) | HostOp::Request(r) => {
+                let deadline = started
+                    .map(|start| self.duration(r.timeout_ms).map(|d| start + d))
+                    .transpose()?;
+                let result = self.submit(key, r, slot, deadline);
+                if matches!(
+                    result,
+                    Err(Status::STOPPED | Status::NOT_FOUND | Status::UNREACHABLE)
+                ) && deadline.is_some_and(|at| at <= Instant::now())
+                {
+                    return Err(Status::TIMEOUT);
+                }
+                return result.map(value);
+            }
             HostOp::Reply(t, r) => return self.reply(key, t, r, slot).map(|()| value(0)),
             _ => {}
+        }
+        #[cfg(test)]
+        if let HostOp::Resolve(name) = &op {
+            tests::trace(key, &format!("resolve {name}"));
         }
         let mut s = lock(&self.state);
         let phase = s.phase(key)?;
         let a = s.actor(key)?;
         a.spec.grants.check(&op)?;
-        if let HostOp::Log(_, text) = op {
-            if text.len() > 4096 {
+        if let HostOp::Log(level, text) = op {
+            if text.len() > logging::MAX_ACTOR_TEXT {
                 return Err(Status::TOO_SMALL);
             }
             let address = a.address.map_or(0, ServiceAddress::bits);
+            let startup = a.startup_slot && !s.published && !s.closing;
+            let closing = s.closing;
             drop(s);
             #[cfg(test)]
             tests::trace(key, text.as_str());
-            eprintln!("actor[{address}] {}", text.as_str());
+            self.log
+                .actor(key, address, level, text.as_str(), startup, closing);
             return Ok(value(0));
         }
         if let HostOp::ChargeReleased(id) = op {
@@ -503,63 +661,56 @@ impl Core {
             return self.peer_op(&mut s, key, op);
         }
         let ok = match op {
-            HostOp::Resolve(name) | HostOp::ResolvePrepared(name) => {
+            HostOp::Resolve(name) => {
                 let k = *s.aliases.get(name.as_str()).ok_or(Status::NOT_FOUND)?;
-                if matches!(op, HostOp::ResolvePrepared(_)) {
-                    if phase != Phase::Preparing
-                        || !a.spec.dependencies.iter().any(|v| v == name.as_str())
-                    {
-                        return Err(Status::DENIED);
-                    }
-                    if let Some(e) = s.phase(k)?.ending() {
-                        return Err(e);
-                    }
-                } else {
-                    s.running(k)?;
-                }
+                s.running(k)?;
                 s.actor(k)?.address.ok_or(Status::NOT_READY)?.bits()
             }
-            HostOp::ServiceCreate(name, cfg, alias) => {
+            HostOp::ServiceCreate(name) => {
                 if s.closing {
                     return Err(Status::STOPPED);
                 }
                 s.running(key)?;
-                if !a.spec.manage.iter().any(|v| v == name.as_str()) {
-                    return Err(Status::DENIED);
-                }
-                if cfg.len() > 65536 || alias.as_ref().into_option().is_some_and(|a| a.len() > 128)
-                {
-                    return Err(Status::TOO_SMALL);
-                }
                 if s.tickets.values().filter(|t| t.owner == key).count()
                     >= self.b.control_slots.get()
                 {
                     return Err(Status::BUSY);
                 }
-                let implementation = self.descriptor(name.as_str())?;
-                for role in implementation.requires.as_slice() {
-                    if !s
-                        .actors
-                        .values()
-                        .any(|a| *a.phase.borrow() == Phase::Running && a.spec.provides(role))
-                    {
-                        return Err(Status::NOT_READY);
+                let guard = if a.spec.guard_create_reply {
+                    let (reply, deadline) = driver::delivery(self, key).ok_or(Status::DENIED)?;
+                    // 原来信可能在同步接纳栈里到期并被 caller 清掉；不是管理地址已经停止。
+                    if deadline <= Instant::now() {
+                        return Err(Status::TIMEOUT);
                     }
-                }
+                    let p = s
+                        .pending
+                        .get(&reply)
+                        .filter(|p| p.callee == key && matches!(p.stage, rpc::Stage::Open))
+                        .ok_or(Status::STOPPED)?;
+                    if p.guarded_child.is_some() {
+                        return Err(Status::BUSY);
+                    }
+                    Some(DeliveryGuard {
+                        owner: key,
+                        reply,
+                        subscription: None,
+                        deadline,
+                    })
+                } else {
+                    None
+                };
+                let spec = self.spec(name.as_str(), false)?;
                 let id = s.ids.issue()?;
-                let (child, _) = self.reserve(
-                    &mut s,
-                    Spec {
-                        implementation,
-                        role: None,
-                        config: cfg.as_slice().into(),
-                        alias: alias.into_option().map(|s| s.as_str().to_owned()),
-                        grants: IngressGrants::default(),
-                        manage: Vec::new(),
-                        dependencies: Vec::new(),
-                    },
-                    true,
-                )?;
+                let (child, _) = self.reserve(&mut s, spec, true)?;
+                if let Some(g) = guard {
+                    let a = s.actor_mut(child)?;
+                    a.delivery = Some(g);
+                    a.deadline = Some(a.deadline.map_or(g.deadline, |d| d.min(g.deadline)));
+                    s.pending
+                        .get_mut(&g.reply)
+                        .expect("本锁内已核对的原入站")
+                        .guarded_child = Some(child);
+                }
                 s.tickets.insert(
                     id,
                     Ticket {
@@ -572,18 +723,13 @@ impl Core {
                 );
                 id
             }
-            HostOp::CreateClaim(id) => s.claim(key, id)?,
+            HostOp::CreateClaim(id) => s.claim(key, id, self.b.control_slots.get())?,
             HostOp::ServiceStop(dst) => {
                 if s.closing {
                     return Err(Status::STOPPED);
                 }
                 let k = s.key(dst)?;
-                if !a
-                    .spec
-                    .manage
-                    .iter()
-                    .any(|v| v == s.actors[&k].spec.implementation.implementation.as_str())
-                {
+                if k != key {
                     return Err(Status::DENIED);
                 }
                 s.stop(k, Status::STOPPED);
@@ -649,38 +795,11 @@ impl Core {
                     });
                 }
                 if s.phase(target)? != Phase::Running
-                    && !(phase == Phase::Preparing
-                        && s.actor(target)?
-                            .spec
-                            .alias
-                            .as_ref()
-                            .is_some_and(|name| a.spec.dependencies.contains(name)))
+                    && !(phase == Phase::Preparing && a.startup_targets.contains(&target))
                 {
                     return Err(Status::DENIED);
                 }
-                if let Some((&id, _)) = a.subs.iter().find(|(_, sub)| sub.target == dst) {
-                    return Ok(value(id));
-                }
-                if a.subs.len() >= self.b.control_slots.get()
-                    || s.actors
-                        .values()
-                        .flat_map(|a| a.subs.values())
-                        .filter(|x| x.target == dst)
-                        .count()
-                        >= self.b.control_slots.get()
-                {
-                    return Err(Status::BUSY);
-                }
-                let id = s.ids.issue()?;
-                s.actor_mut(key)?.subs.insert(
-                    id,
-                    Subscription {
-                        target: dst,
-                        gone: false,
-                        action: phase.action(),
-                    },
-                );
-                id
+                s.subscribe(key, dst, phase.action(), self.b.control_slots.get())?
             }
             HostOp::ResourceCancel(id) => {
                 s.actor_mut(key)?
@@ -702,21 +821,16 @@ pub struct Node {
     started: bool,
 }
 impl Node {
-    /// 在既有身份目录和已装载实现上执行清单三动作。只有实例显式申请才建立网络监听。
+    /// 在既有身份目录和已装载实现上执行一次已核的预编译引导。只有实例显式申请才建立网络监听。
     /// # Errors
-    /// 清单或身份无效、重复启动、动作失败/超时均失败；先逆序关闭本次预留。
+    /// 配置或身份无效、重复启动、动作错序/失败/超时均失败；先逆序关闭本次预留。
     pub fn start(
         manifest: &Manifest,
         registry: Implementations,
         identity_dir: &Path,
     ) -> Result<Self, StartError> {
-        let mut node = Self::new(
-            manifest,
-            registry,
-            identity_dir,
-            Shutdown::new(&manifest.shutdown),
-        )?;
-        node.start_manifest(manifest)
+        let mut node = Self::new(manifest, registry, identity_dir, Shutdown::new(manifest)?)?;
+        node.start_manifest(manifest, None)
             .map_err(StartError::Instance)?;
         node.started = true;
         Ok(node)
@@ -730,10 +844,7 @@ impl Node {
         if Handle::try_current().is_ok() {
             return Err(StartError::Instance(Status::DENIED));
         }
-        manifest
-            .validate()
-            .and_then(|()| manifest.check(&registry))
-            .map_err(StartError::Config)?;
+        manifest.check(&registry).map_err(StartError::Config)?;
         let identity = Identity::open(identity_dir, manifest.node, manifest.sequence_block)
             .map_err(StartError::Identity)?;
         let mut peers = peer::Peers::default();
@@ -762,7 +873,9 @@ impl Node {
                 registered_routes: HashMap::new(),
                 ports: HashMap::new(),
             }),
+            log: shutdown.log.clone(),
             registry,
+            service_config: manifest.services.clone(),
             boot: identity.boot(),
             identity: Arc::new(Mutex::new(identity)),
             stop_config: manifest.shutdown.clone(),
@@ -789,78 +902,6 @@ impl Node {
             shutdown,
             started: false,
         })
-    }
-    fn start_manifest(&self, m: &Manifest) -> Result<(), Status> {
-        let mut stop = self.shutdown.stage.subscribe();
-        let mut created = HashMap::new();
-        {
-            let mut s = lock(&self.core.state);
-            // 所有 alias 先预留，key 顺序与显式 create 一致，失败时反序停止。
-            for action in m.actions.iter().filter(|a| a.kind == Kind::Create) {
-                if *stop.borrow() != StopStage::Open {
-                    return Err(Status::STOPPED);
-                }
-                let e = m
-                    .instances
-                    .iter()
-                    .find(|e| e.alias == action.alias)
-                    .ok_or(Status::NOT_FOUND)?;
-                let spec = Spec {
-                    implementation: self.core.descriptor(&e.implementation)?,
-                    role: e.role.clone(),
-                    config: e.config.as_bytes().into(),
-                    alias: Some(e.alias.clone()),
-                    grants: e.grants,
-                    manage: e.manage.clone(),
-                    dependencies: e.prepare_dependencies.clone(),
-                };
-                created.insert(&e.alias, self.core.reserve(&mut s, spec, false)?);
-            }
-        }
-        for a in &m.actions {
-            let (key, rx) = created.get_mut(&a.alias).ok_or(Status::NOT_FOUND)?;
-            {
-                let mut s = lock(&self.core.state);
-                if *stop.borrow() != StopStage::Open {
-                    return Err(Status::STOPPED);
-                }
-                let actor = s.actor_mut(*key)?;
-                actor.goal = Some(a.kind);
-                actor.deadline =
-                    Some(Instant::now() + Duration::from_millis(self.core.b.timeout_ms.get()));
-                actor.signal.notify_one();
-            }
-            let target = match a.kind {
-                Kind::Create => Phase::Created,
-                Kind::Prepare => Phase::Prepared,
-                Kind::Start => Phase::AwaitingClaim,
-            };
-            let phase = self.core.rt.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = stop.wait_for(|p| *p != StopStage::Open) => Err(Status::STOPPED),
-                    r = rx.wait_for(|p| *p == target || p.ending().is_some()) => r.map(|p| *p).map_err(|_| Status::STOPPED),
-                }
-            })?;
-            if let Some(e) = phase.ending() {
-                return Err(e);
-            }
-            if a.kind == Kind::Start {
-                lock(&self.core.state).publish(*key)?;
-            }
-        }
-        let mut s = lock(&self.core.state);
-        let stage = stop.borrow();
-        if s.closing || *stage != StopStage::Open {
-            return Err(Status::STOPPED);
-        }
-        for (key, _) in created.values() {
-            s.running(*key)?;
-        }
-        s.published = true;
-        s.publish_peers();
-        s.net.resume_accept();
-        Ok(())
     }
     /// 查询已经认领发布的别名；旧地址和待认领实例不可见。
     pub fn resolve(&self, name: &str) -> Option<ServiceAddress> {

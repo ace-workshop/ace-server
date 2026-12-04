@@ -33,9 +33,17 @@ def cargo(*command, capture=False):
     return subprocess.run(["cargo", *command], stdout=subprocess.PIPE if capture else None, text=True, check=True, timeout=900).stdout
 
 
+cargo("build", "--locked", "--release", "-p", "ace-fixture-bootstrap")
 for role in ("caller", "echo"):
     cargo("build", "--locked", "--release", "-p", "ace-fixture-" + role, "--example", "runtime_" + role)
 target = Path(json.loads(cargo("metadata", "--no-deps", "--locked", "--format-version", "1", capture=True))["target_directory"])
+suffix = "dylib" if sys.platform == "darwin" else "so"
+bootstrap = f"libace_fixture_bootstrap.{suffix}"
+libs = work / "lib"
+libs.mkdir()
+for name in [bootstrap, f"libruntime_caller.{suffix}", f"libruntime_echo.{suffix}"]:
+    release = target / "release"
+    (libs / name).symlink_to((release if name == bootstrap else release / "examples") / name)
 artifacts = cargo("test", "--release", "--locked", "-p", "ace-server-host", "--lib", "--no-run", "--message-format=json-render-diagnostics", capture=True)
 [binary] = [m["executable"] for m in map(json.loads, artifacts.splitlines()) if m.get("executable") and m["target"]["kind"] == ["lib"]]
 
@@ -45,12 +53,11 @@ def case(test, backend, shape, count):
     d.mkdir()
     if test == "actor_rpcs":
         actors = [("echo", 0)] if shape == "single" else [(role, i) for i in range(4) for role in ("caller", "echo")]
-        actions = ','.join('{kind="%s",alias="%s%d"}' % (op, r, i) for r, i in actors for op in ("create", "prepare", "start"))
         (d / "node.toml").write_text(f'''revision=1
 node=1
 sequence_block=256
-libraries=["runtime_caller","runtime_echo"]
-actions=[{actions}]
+libraries=["ace_fixture_bootstrap","runtime_caller","runtime_echo"]
+bootstrap="ace_fixture_bootstrap"
 [budgets]
 workers={count}
 instances=8
@@ -59,10 +66,10 @@ control_slots=128
 task_slots=128
 polls_per_turn=16
 payload_bytes=131072
-''' + ''.join(f'[[instances]]\nimplementation="test.{r}"\nalias="{r}{i}"\nconfig="measure-{backend}"\n' for r, i in actors))
+''' + ''.join(f'[{r}{i}]\nimplementation="test.{r}"\nmode="measure-{backend}"\n' for r, i in actors))
     command = [binary, "--ignored", "--exact", "runtime::measurements::" + test, "--nocapture"]
     with (d / "result.log").open("w") as log:
-        env = dict(os.environ, ACE_LOAD=shape, ACE_BACKEND=backend, ACE_WORKERS=str(count), ACE_MEASURE_DIR=str(d), ACE_RUNTIME_LIBS=str(target / "release/examples"))
+        env = dict(os.environ, ACE_LOAD=shape, ACE_BACKEND=backend, ACE_WORKERS=str(count), ACE_MEASURE_DIR=str(d), ACE_RUNTIME_LIBS=str(libs))
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=60)
     lines = (d / "result.log").read_text().splitlines()
     print(d.name, *[line for line in lines if line.startswith(("rpc ", "backend ", "measurement "))], "exit=" + str(result.returncode), sep="\n", flush=True)

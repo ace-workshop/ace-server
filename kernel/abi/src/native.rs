@@ -1,5 +1,7 @@
 //! 受信的 native 服务调用边界；纯帧／客户端无需启用 `native`。
 //! 本机表用 abi_stable 的根布局检查，线上从不复制这些结构的内存。
+mod bootstrap;
+mod streams;
 use crate::{ABI_VERSION, FRAME_REV, Status};
 use abi_stable::{
     StableAbi,
@@ -9,7 +11,9 @@ use abi_stable::{
 };
 use ace_net_proto::ServiceAddress;
 use ace_server_local::{LocalOwned, LocalType};
+pub use bootstrap::*;
 use core::num::{NonZeroU32, NonZeroU64};
+pub use streams::*;
 
 /// 本次调用中唯一可移动的本地对象槽。空槽表示未提供或已经取走。
 pub type LocalSlot = ROption<LocalOwned>;
@@ -110,27 +114,6 @@ impl Method {
         ])
     }
 }
-/// 版本化逻辑角色，不暴露其它角色的内部状态。
-#[repr(C)]
-#[derive(Clone, Copy, StableAbi)]
-pub struct Role {
-    /// 配置可引用的逻辑名。
-    pub name: RStr<'static>,
-    /// 角色契约修订。
-    pub revision: u32,
-    /// 该角色实际装配的 codec、修订和选项。
-    pub codec: [u32; 3],
-}
-impl Role {
-    /// 静态装配一个角色能力或所需依赖。
-    pub const fn new(name: &'static str, revision: u32, codec: [u32; 3]) -> Self {
-        Self {
-            name: RStr::from_str(name),
-            revision,
-            codec,
-        }
-    }
-}
 /// 启动装载时由宿主核验的静态声明。
 #[repr(C)]
 #[derive(Clone, Copy, StableAbi)]
@@ -147,22 +130,12 @@ pub struct Descriptor {
     pub build_id: RStr<'static>,
     /// 必须声明状态可在线程间迁移且回调串行。
     pub migratable_serial: u8,
-    /// 本实现可承担的角色。
-    pub roles: RSlice<'static, Role>,
-    /// 运行所需角色。
-    pub requires: RSlice<'static, Role>,
     /// 共享方法元数据。
     pub methods: RSlice<'static, Method>,
 }
 impl Descriptor {
-    /// 由 SDK 服务静态声明实现名、版本化角色及方法。
-    pub const fn new(
-        name: &'static str,
-        build: &'static str,
-        roles: &'static [Role],
-        requires: &'static [Role],
-        methods: &'static [Method],
-    ) -> Self {
+    /// 由 SDK 服务静态声明实现名及方法。
+    pub const fn new(name: &'static str, build: &'static str, methods: &'static [Method]) -> Self {
         Self {
             abi_size: size_of::<Self>() as u32,
             abi_version: ABI_VERSION,
@@ -170,8 +143,6 @@ impl Descriptor {
             implementation: RStr::from_str(name),
             build_id: RStr::from_str(build),
             migratable_serial: 1,
-            roles: RSlice::from_slice(roles),
-            requires: RSlice::from_slice(requires),
             methods: RSlice::from_slice(methods),
         }
     }
@@ -317,10 +288,8 @@ pub enum HostOp<'a> {
     Reply(u64, Reply<'a>),
     /// 按别名解析已经 Running 的地址。
     Resolve(RStr<'a>),
-    /// 仅按获批准备依赖取得保留地址，不授予普通业务可见性。
-    ResolvePrepared(RStr<'a>),
-    /// 只从启动装载的实现创建，参数依次为实现键、配置、可选别名。
-    ServiceCreate(RStr<'a>, RSlice<'a, u8>, ROption<RStr<'a>>),
+    /// 按固定配置的名字创建普通实例；不携带保护能力、配置字节或 FD。
+    ServiceCreate(RStr<'a>),
     /// 成功返回 Future 的同一 poll 认领管理票据；宿主在此发布实例及 alias。
     CreateClaim(u64),
     /// 取消尚未认领的创建；不会销毁已经交付的实例。
@@ -331,7 +300,7 @@ pub enum HostOp<'a> {
     ChargeReleased(u64),
     /// 通知专用生命周期槽有进展，不经普通业务 mailbox。
     LifecycleReady(LifecycleAction),
-    /// 登记本地停止命令，不阻塞等待自身析构。
+    /// 登记本实例停止；非本人地址拒绝，不阻塞等待析构。
     ServiceStop(u64),
     /// 订阅本地终态：Ok + 非零 token 表示登记；Stopped/Faulted 为目标终态快照，
     /// NotFound 表示地址已回收。后两类均无订阅槽。
@@ -413,12 +382,10 @@ impl HostResult {
         }
     }
 }
-/// 本机启动检查的输入；角色须来自调用者的 requires，方法键按调用者视角分向。
+/// 本机启动检查的输入；方法键按调用者视角分向。
 #[repr(C)]
 #[derive(Clone, Copy, StableAbi)]
 pub struct StartupPeer<'a> {
-    /// 要求部署在目标地址上的角色名；修订和 codec 来自双方实际的描述表。
-    pub role: RStr<'a>,
     /// 调用者必须能向目标发送的普通服务方法。
     pub send_methods: RSlice<'a, u32>,
     /// 目标必须能向调用者发送的普通服务方法。
@@ -428,8 +395,8 @@ pub struct StartupPeer<'a> {
     /// 目标必须已持有对当前调用实例的有效终态订阅。
     pub require_subscription: bool,
 }
-/// 启动对端检查的独立版本；不改变普通 HostOp 的编号或语义。
-pub const STARTUP_PEER_CHECK_V1: u32 = 1;
+/// 当前代启动对端检查表的修订。
+pub const STARTUP_PEER_CHECK_VERSION: u32 = 2;
 /// 可选的单项宿主能力。取得本表前须经根布局校验，调用前须核对版本。
 #[repr(C)]
 #[derive(StableAbi)]
@@ -453,6 +420,8 @@ pub struct HostApi {
     pub wake: extern "C" fn(u64, u64),
     /// 可选的本机启动对端检查；缺席时不能以普通解析或订阅代替。
     pub startup_peer_check: ROption<&'static StartupPeerCheck>,
+    /// 可选的受管原始字节流表；存在并不授予任何端点。
+    pub streams: ROption<&'static StreamApi>,
 }
 /// 创建入参；配置切片只在 create 返回前有效。
 #[repr(C)]
@@ -474,15 +443,23 @@ pub struct CreateArgs<'a> {
     pub boot: u64,
     /// 运维配置的节点通告端点；仅本地运行时可为空。
     pub advertised: RStr<'a>,
-    /// 服务自有配置。
+    /// 原样借给构造器的业务字节；不表示启动描述符或其它资源。
     pub config: RSlice<'a, u8>,
 }
+/// 可选的同步启动输入构造。只借本槽读端到返回；输出与同库原 `ServiceApi` 配对。
+/// # Safety
+/// 调用者须核实同库归属、受信签名和原槽；只读非阻塞匿名管道须活至实际返回，输出槽为空且独占。
+pub type StartupInputCreateV1 = unsafe extern "C" fn(CreateArgs<'_>, i32, &mut *mut ()) -> Status;
+/// 只在原库句柄定位这一个版本，不按次序试探其它签名。
+pub const STARTUP_INPUT_CREATE_V1: &[u8] = b"ace_service_create_startup_input_v1\0";
 /// 宿主为此实例配置的 SDK 预算；不把插件自有分配当成可沙箱的内存。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, StableAbi)]
 pub struct SdkLimits {
     /// 同时驻留的入站任务槽上限。
     pub task_slots: NonZeroU32,
+    /// 总任务槽中专留给受管流驱动的数量；普通槽与动态实例为零。
+    pub stream_tasks: u32,
     /// 受管负载的字节上限；响应另受每次请求的预留额度限制。
     pub payload_bytes: NonZeroU64,
 }
@@ -604,6 +581,8 @@ pub enum Event<'a> {
     ResourceGone(u64, u64),
     /// 已合并的回复出口可写提示。
     ReplyWritable(u64),
+    /// 本代流或监听可能可推进；可合并，不是数据、EOF 或远端回执。
+    StreamReady(ResourceHandle),
 }
 impl Event<'_> {
     /// 可由宿主登记为初始化动作的依赖；还须匹配该动作、owner 和资源代次。
@@ -668,9 +647,9 @@ impl Event<'_> {
 #[derive(StableAbi)]
 pub enum Control<'a> {
     /// 准备本地依赖，尚不可接纳普通业务。
-    Prepare,
+    Prepare(StartupTargets<'a>),
     /// 启动实例；是否对外可见由宿主决定。
-    Start,
+    Start(StartupTargets<'a>),
     /// 非零 poll 次数预算，不抢占单次用户回调。
     Poll(u32),
     /// 仅推进指定初始化动作，不 poll 普通业务任务；第二个参数为非零预算。
@@ -757,15 +736,29 @@ const _: () = {
     );
 };
 
-/// 唯一版本化的服务入口位于常驻根模块；上游先校验全表，再允许取得函数指针。
+/// 同一常驻根可装载服务表、一次性引导入口，或两者；独立 V1 符号不在此表。
 #[repr(C)]
 #[derive(StableAbi)]
 #[sabi(kind(Prefix(prefix_ref = ServiceModuleRef)))]
 #[sabi(missing_field(panic))]
 pub struct ServiceModule {
-    /// 服务 ABI v1，返回同库常驻表。
+    /// 本机 ABI 代次；旧根不作向后解释。
+    pub abi_version: u32,
+    /// 存在才登记为已装载服务实现。
+    pub service: ROption<&'static ServiceApi>,
+    /// 存在且被配置唯一选中时，才执行一次同步引导。
     #[sabi(last_prefix_field)]
-    pub ace_service_v1: extern "C" fn() -> &'static ServiceApi,
+    pub bootstrap: ROption<&'static BootstrapEntry>,
+}
+impl ServiceModule {
+    /// 普通服务根，不带启动入口。
+    pub const fn service(table: &'static ServiceApi) -> Self {
+        Self {
+            abi_version: ABI_VERSION,
+            service: ROption::RSome(table),
+            bootstrap: ROption::RNone,
+        }
+    }
 }
 impl RootModule for ServiceModuleRef {
     abi_stable::declare_root_module_statics! {ServiceModuleRef}

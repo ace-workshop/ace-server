@@ -2,7 +2,10 @@
 use abi_stable::{prefix_type::PrefixTypeTrait, std_types::ROption::RNone};
 use ace_net_proto::ServiceAddress;
 use ace_server_abi::{ABI_VERSION, Status, native::*};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    os::fd::BorrowedFd,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 /// 调用实例的不可伪造来源由宿主根据 context 解析，不接受客户端指定的来源字段。
 /// 这是受信 native SDK 的约束，不是内存沙箱。
@@ -11,6 +14,7 @@ pub struct Context {
     pub(crate) api: &'static HostApi,
     pub(crate) key: u64,
     pub(crate) managed: bool,
+    pub(crate) driver: std::sync::Weak<std::sync::Mutex<crate::tasks::Ready>>,
     pub(crate) waiters: std::sync::Arc<std::sync::Mutex<crate::rpc::Waiters>>,
     wake_token: core::num::NonZeroU64,
     limits: SdkLimits,
@@ -64,7 +68,7 @@ impl Context {
 /// use ace_server_sdk::{Context, Service, Status, native::Descriptor};
 /// struct Local(std::rc::Rc<()>);
 /// impl Service for Local {
-///     const DESCRIPTOR: Descriptor = Descriptor::new("local", "1", &[], &[], &[]);
+///     const DESCRIPTOR: Descriptor = Descriptor::new("local", "1", &[]);
 ///     fn create(_: Context, _: &[u8]) -> Result<Self, Status> { Ok(Self(std::rc::Rc::new(()))) }
 /// }
 /// ```
@@ -76,6 +80,16 @@ pub trait Service: Send + 'static + Sized {
     /// # Errors
     /// 无效配置或资源不足时返回具体状态，不产生部分可用实例。
     fn create(context: Context, config: &[u8]) -> Result<Self, Status>;
+    /// 仅供显式选择了本库可选启动入口的清单槽；如需稍后使用，必须自己复制此借用。
+    /// # Errors
+    /// 默认拒绝；失败时不构造半实例，也不回落普通构造。
+    fn create_with_startup_input(
+        _ctx: Context,
+        _config: &[u8],
+        _input: BorrowedFd<'_>,
+    ) -> Result<Self, Status> {
+        Err(Status::DENIED)
+    }
     /// 接纳一条业务，不能保存字节借用。尚未实现的服务显式 NotReady。
     fn on_message(&mut self, _message: Message<'_>, _slot: &mut LocalSlot) -> Status {
         Status::NOT_READY
@@ -92,9 +106,32 @@ pub trait Service: Send + 'static + Sized {
     fn cancel(&mut self) {}
 }
 extern "C" fn create<S: Service>(args: CreateArgs<'_>, out: &mut *mut ()) -> Status {
+    construct(args, out, S::create)
+}
+/// 实现可选启动入口，始终按同一具体服务类型分配实例。
+/// # Safety
+/// `input` 必须是受信宿主为本槽持有到同步返回的匿名只读非阻塞管道，`out` 为空且独占。
+/// 成功后返回的状态只可由同库 `api::<S>()` 串行驱动并最终销毁一次。
+pub unsafe fn create_with_startup_input<S: Service>(
+    args: CreateArgs<'_>,
+    input: i32,
+    out: &mut *mut (),
+) -> Status {
+    // SAFETY: 上述调用前提保证描述符在整个同步构造内有效；不接管、不保留原编号。
+    let input = unsafe { BorrowedFd::borrow_raw(input) };
+    construct(args, out, |ctx, cfg| {
+        S::create_with_startup_input(ctx, cfg, input)
+    })
+}
+fn construct<S: Service>(
+    args: CreateArgs<'_>,
+    out: &mut *mut (),
+    build: impl FnOnce(Context, &[u8]) -> Result<S, Status>,
+) -> Status {
+    if let Err(e) = args.validate_host() {
+        return e;
+    }
     if !out.is_null()
-        || args.host.abi_version != ABI_VERSION
-        || args.host.abi_size < size_of::<HostApi>() as u32
         || args.context == 0
         || !(1..=ServiceAddress::MAX_SEQUENCE).contains(&args.boot)
         || args.advertised.len() > 512
@@ -111,6 +148,7 @@ extern "C" fn create<S: Service>(args: CreateArgs<'_>, out: &mut *mut ()) -> Sta
         api: args.host,
         key: args.context,
         managed: false,
+        driver: Default::default(),
         waiters: Default::default(),
         wake_token: args.wake_token,
         limits: args.limits,
@@ -118,7 +156,7 @@ extern "C" fn create<S: Service>(args: CreateArgs<'_>, out: &mut *mut ()) -> Sta
         boot: args.boot,
         advertised: args.advertised.as_str().into(),
     };
-    match catch_unwind(AssertUnwindSafe(|| S::create(ctx, args.config.as_slice()))) {
+    match catch_unwind(AssertUnwindSafe(|| build(ctx, args.config.as_slice()))) {
         Ok(Ok(s)) => {
             *out = Box::into_raw(Box::new(s)).cast();
             Status::OK
@@ -199,10 +237,7 @@ pub extern "C" fn api<S: Service>() -> &'static ServiceApi {
 }
 /// 从薄 cdylib 的 export_root_module 入口返回；上游验证根模块的递归布局。
 pub fn export<S: Service>() -> ServiceModuleRef {
-    ServiceModule {
-        ace_service_v1: api::<S>,
-    }
-    .leak_into_prefix()
+    ServiceModule::service(api::<S>()).leak_into_prefix()
 }
 
 impl Context {
@@ -212,15 +247,9 @@ impl Context {
     pub fn resolve(&self, alias: &str) -> Result<ServiceAddress, Status> {
         address(self.command(HostOp::Resolve(alias.into())))
     }
-    /// 在 Prepare 中取得清单授权的依赖地址，不授予普通业务可见性。
+    /// 在本机清单的 Prepare／Start 中核对本次指定的实际对端，不获取新地址、订阅或普通消息权限。
     /// # Errors
-    /// 依赖未创建、未授权或阶段不符时失败。
-    pub fn resolve_prepared(&self, alias: &str) -> Result<ServiceAddress, Status> {
-        address(self.command(HostOp::ResolvePrepared(alias.into())))
-    }
-    /// 在本机清单的 Prepare／Start 中核对实际角色对端，不获取新地址、订阅或普通消息权限。
-    /// # Errors
-    /// 能力缺席返回 NotReady，版本或角色契约不匹配返回 Protocol；阶段、权限、方法及订阅错误原样返回。
+    /// 能力缺席返回 NotReady，版本或实际方法契约不匹配返回 Protocol；阶段、权限、方法及订阅错误原样返回。
     pub fn check_startup_peer(
         &self,
         target: ServiceAddress,
@@ -231,7 +260,7 @@ impl Context {
             .startup_peer_check
             .into_option()
             .ok_or(Status::NOT_READY)?;
-        if api.version != STARTUP_PEER_CHECK_V1 {
+        if api.version != STARTUP_PEER_CHECK_VERSION {
             return Err(Status::PROTOCOL);
         }
         let status = (api.check)(self.key, target.bits(), required);
@@ -340,4 +369,29 @@ fn resource(r: HostResult) -> Result<ResourceHandle, Status> {
         id: r.value,
         generation: r.generation,
     })
+}
+
+/// 参与启动管道的薄库同时导出普通根与一个 v1 构造；两者由相同具体实例类型生成。
+#[macro_export]
+macro_rules! export_startup_input_service {
+    ($service:ty) => {
+        #[abi_stable::export_root_module]
+        fn root() -> $crate::native::ServiceModuleRef {
+            $crate::export::<$service>()
+        }
+        /// 借用本槽启动读端，成功状态归本库普通函数表。
+        /// # Safety
+        /// 调用者须核实本库与原槽绑定，保证 input 为独占移交给该槽且活至同步返回的只读非阻塞匿名管道，
+        /// out 初始为空且由调用者独占。成功句柄由本库原表串行驱动、取消和销毁一次。
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn ace_service_create_startup_input_v1(
+            args: $crate::native::CreateArgs<'_>,
+            input: i32,
+            out: &mut *mut (),
+        ) -> $crate::Status {
+            // SAFETY: 调用者遵守本导出契约；具体类型与上面的原根完全相同。
+            unsafe { $crate::create_with_startup_input::<$service>(args, input, out) }
+        }
+        const _: $crate::native::StartupInputCreateV1 = ace_service_create_startup_input_v1;
+    };
 }

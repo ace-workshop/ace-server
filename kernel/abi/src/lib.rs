@@ -4,8 +4,8 @@
 /// 启用 native 时才链接稳定布局库。
 #[cfg(feature = "native")]
 pub mod native;
-/// 两张函数表协商的主版本。
-pub const ABI_VERSION: u32 = 1;
+/// native 普通根、服务表和宿主调用的同一代修订。
+pub const ABI_VERSION: u32 = 3;
 /// 框架帧修订，独立于业务编解码器。
 pub use ace_net_proto::FRAME_REV;
 

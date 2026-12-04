@@ -3,7 +3,10 @@ use crate::{
     native::*,
     tasks::{Tasks, lock},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    os::fd::BorrowedFd,
+    sync::{Arc, Mutex},
+};
 /// Actor 私有状态的短同步访问；闭包不能移出借用或跨 await 持锁。
 pub struct State<S>(Arc<Mutex<S>>);
 impl<S> Clone for State<S> {
@@ -25,6 +28,21 @@ pub trait ActorService: Send + 'static + Sized {
     /// # Errors
     /// 配置或依赖不满足时返回具体错误。
     fn create(ctx: Context, config: &[u8]) -> Result<Self, Status>;
+    /// 用本槽受信启动输入建立同一业务状态；原始配置字节不携带资源。
+    /// # Errors
+    /// 默认拒绝；后续任务需要读端时只可保存独立副本。
+    fn create_with_startup_input(
+        _ctx: Context,
+        _config: &[u8],
+        _input: BorrowedFd<'_>,
+    ) -> Result<Self, Status> {
+        Err(Status::DENIED)
+    }
+    /// 首次普通 Poll 时可提交一份本实例的有界任务（例如一次本地部署交接）。
+    /// 不在 Prepare/Start 内执行，不新建线程；同其它任务共用容量、就绪队列及 Cancel。
+    fn running(_state: State<Self>) -> Option<Handler> {
+        None
+    }
     /// 匹配方法并返回拥有所有权的 handler，不能阻塞或借用实例跨 await。
     fn handle(state: State<Self>, msg: Incoming) -> Handler;
     /// 接纳 owner 的一帧网络数据；可在同步检查／提交后返回一个有界任务等待结果。
@@ -67,16 +85,34 @@ pub struct Actor<S> {
     ctx: Context,
     state: State<S>,
     tasks: Tasks,
+    running: bool,
+}
+impl<S: ActorService> Actor<S> {
+    fn construct(
+        mut ctx: Context,
+        build: impl FnOnce(Context) -> Result<S, Status>,
+    ) -> Result<Self, Status> {
+        ctx.managed = true;
+        let tasks = Tasks::new(&mut ctx);
+        Ok(Self {
+            state: State(Arc::new(Mutex::new(build(ctx.clone())?))),
+            tasks,
+            running: false,
+            ctx,
+        })
+    }
 }
 impl<S: ActorService> Service for Actor<S> {
     const DESCRIPTOR: Descriptor = S::DESCRIPTOR;
-    fn create(mut ctx: Context, config: &[u8]) -> Result<Self, Status> {
-        ctx.managed = true;
-        Ok(Self {
-            state: State(Arc::new(Mutex::new(S::create(ctx.clone(), config)?))),
-            tasks: Tasks::new(ctx.clone()),
-            ctx,
-        })
+    fn create(ctx: Context, config: &[u8]) -> Result<Self, Status> {
+        Self::construct(ctx, |ctx| S::create(ctx, config))
+    }
+    fn create_with_startup_input(
+        ctx: Context,
+        config: &[u8],
+        input: BorrowedFd<'_>,
+    ) -> Result<Self, Status> {
+        Self::construct(ctx, |ctx| S::create_with_startup_input(ctx, config, input))
     }
     fn on_message(&mut self, m: Message<'_>, slot: &mut LocalSlot) -> Status {
         if !self.tasks.has_capacity() {
@@ -91,6 +127,13 @@ impl<S: ActorService> Service for Actor<S> {
     }
     fn on_control(&mut self, op: Control<'_>, slot: &mut LocalSlot) -> Progress {
         if let Control::Poll(n) = op {
+            self.ctx.return_streams();
+            if !self.running && self.tasks.has_capacity() {
+                self.running = true;
+                if let Some(task) = S::running(self.state.clone()) {
+                    self.tasks.insert(task);
+                }
+            }
             return self.tasks.poll(n);
         }
         if let Control::Event(Event::Network(NetEvent::Data(conn, bytes))) = op {

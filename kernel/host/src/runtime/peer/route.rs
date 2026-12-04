@@ -78,7 +78,12 @@ impl Core {
             _ => Err(Status::DENIED),
         }
     }
-    pub(in crate::runtime) fn peer_submit(&self, key: u64, r: Outbound<'_>) -> Result<u64, Status> {
+    pub(in crate::runtime) fn peer_submit(
+        &self,
+        key: u64,
+        r: Outbound<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<u64, Status> {
         if r.body.representation != Representation::Bytes
             || r.reply.representation != Representation::Bytes
         {
@@ -112,7 +117,7 @@ impl Core {
         if r.reply.ceiling > m.max_reply_bytes.min(self.limits().response_bytes.into()) {
             return Err(Status::TOO_SMALL);
         }
-        let mut pending = self.reserve_call(&s, key, (link.id, m), r, &mut ids)?;
+        let mut pending = self.reserve_call(&s, key, (link.id, m), r.reply, deadline, &mut ids)?;
         let kind = if let Some((token, _, p)) = &mut pending {
             let call = Call {
                 session: NonZeroU64::new(*token).ok_or(Status::PROTOCOL)?,
@@ -150,6 +155,7 @@ impl Core {
                 self.limits(),
                 self.b.net_frame_bytes.get(),
                 Some(charge),
+                pending.as_ref().map(|(_, _, p)| p.deadline),
             )?;
         s.ids = ids;
         if let Some((token, id, p)) = pending {
@@ -160,18 +166,6 @@ impl Core {
             Ok(0)
         }
     }
-    fn target(&self, s: &State, r: Route, head: FrameHead) -> Result<(u64, Method), Status> {
-        let ceiling = if let Kind::Request(call) = head.message {
-            if call.max_response_bytes > self.limits().response_bytes {
-                return Err(Status::TOO_SMALL);
-            }
-            self.duration(call.timeout_ms.get())?;
-            u64::from(call.max_response_bytes)
-        } else {
-            0
-        };
-        s.input_method(r.destination, native(head.wire), entry(r.entry), ceiling)
-    }
     // 先看固定头；拒绝的请求仍在有界出口回无体终态。过期响应只排空，不取得 body 空间。
     pub(super) fn preflight(
         &self,
@@ -179,7 +173,8 @@ impl Core {
         h: ResourceHandle,
         route: Option<Route>,
         head: FrameHead,
-    ) -> Result<Result<(), Status>, Status> {
+        started: Instant,
+    ) -> Result<Result<Option<Instant>, Status>, Status> {
         let l = s.peers.link(h)?;
         let Some(r) = route else {
             check_peer_method(
@@ -188,7 +183,7 @@ impl Core {
                 l.stage(),
                 1,
             )?;
-            return Ok(Ok(()));
+            return Ok(Ok(None));
         };
         if !l.active()
             || l.hello.is_none_or(|v| v.node != r.source.node())
@@ -206,7 +201,7 @@ impl Core {
             };
             let b = p.remote.ok_or(Status::PROTOCOL)?;
             match b.response(h, r, head, p.method.wire) {
-                Ok(()) => Ok(Ok(())),
+                Ok(()) => Ok(Ok(None)),
                 Err(FrameError::Limit) => Ok(Err(Status::TOO_SMALL)),
                 Err(_) => Err(Status::PROTOCOL),
             }
@@ -218,10 +213,23 @@ impl Core {
             {
                 return Err(Status::PROTOCOL);
             }
-            if s.closing {
-                return Ok(Err(Status::STOPPED));
-            }
-            Ok(self.target(s, r, head).map(|_| ()))
+            Ok((|| {
+                let (deadline, ceiling) = if let Kind::Request(call) = head.message {
+                    if call.max_response_bytes > self.limits().response_bytes {
+                        return Err(Status::TOO_SMALL);
+                    }
+                    let at = started + self.duration(call.timeout_ms.get())?;
+                    rpc::remaining_ms(at, Instant::now()).ok_or(Status::TIMEOUT)?;
+                    (Some(at), u64::from(call.max_response_bytes))
+                } else {
+                    (None, 0)
+                };
+                if s.closing {
+                    return Err(Status::STOPPED);
+                }
+                s.input_method(r.destination, native(head.wire), entry(r.entry), ceiling)?;
+                Ok(deadline)
+            })())
         }
     }
     pub(super) fn route_input(
@@ -231,11 +239,20 @@ impl Core {
         r: Route,
         head: FrameHead,
         b: &[u8],
-        checked: Result<(), Status>,
+        checked: Result<Option<Instant>, Status>,
     ) -> Result<(), Status> {
         s.peers.link(h)?;
-        // 关停时拒新的业务，但不因这一帧撤掉仍需传 Leave/终结通知的已授权控制连接。
-        let checked = if s.closing && !matches!(head.message, Kind::Response { .. }) {
+        let checked = checked.and_then(|at| {
+            if let Some(at) = at {
+                rpc::remaining_ms(at, Instant::now()).ok_or(Status::TIMEOUT)?;
+            }
+            Ok(at)
+        });
+        // 关停时拒新的业务，但不能把已耗尽的期限报成目标退役，也不撤仍需收尾的控制连接。
+        let checked = if s.closing
+            && checked != Err(Status::TIMEOUT)
+            && !matches!(head.message, Kind::Response { .. })
+        {
             Err(Status::STOPPED)
         } else {
             checked
@@ -277,7 +294,7 @@ impl Core {
                 Ok(())
             }
             Kind::Request(call) => {
-                let result = checked.and_then(|()| {
+                let result = checked.and_then(|deadline| {
                     self.inbound(
                         s,
                         h.id,
@@ -291,6 +308,7 @@ impl Core {
                             timeout_ms: call.timeout_ms.get(),
                         },
                         entry,
+                        Some(deadline.ok_or(Status::PROTOCOL)?),
                     )
                 });
                 if let Err(e) = result {
@@ -310,7 +328,7 @@ impl Core {
             }
             Kind::Send => {
                 checked?;
-                let (k, _) = self.target(s, r, head)?;
+                let (k, _) = s.input_method(r.destination, native(head.wire), entry, 0)?;
                 let cost = s
                     .actor(k)?
                     .budget
@@ -323,7 +341,6 @@ impl Core {
                         source: r.source.bits(),
                         wire: native(head.wire),
                         entry,
-                        timeout: 0,
                         reply: ReplyBudget {
                             representation: Representation::Bytes,
                             ceiling: 0,

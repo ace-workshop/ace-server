@@ -116,7 +116,7 @@ impl Owner {
     }
     pub(super) fn control(&mut self, ctx: &Context, op: Control<'_>) -> Progress {
         let status = match op {
-            Control::Prepare => {
+            Control::Prepare(_) => {
                 for t in [Transport::Tcp, Transport::Kcp] {
                     match ctx.net_listen(t, "127.0.0.1:0") {
                         Ok(h) => self.waiting.push(h),
@@ -149,7 +149,7 @@ impl Owner {
             Control::LifecyclePoll(LifecycleAction::Prepare, _) if self.waiting.is_empty() => {
                 self.status
             }
-            Control::Start => Status::OK,
+            Control::Start(_) => Status::OK,
             Control::Poll(_) => {
                 if !self.capacity {
                     Self::log(ctx, "net-task-paused");

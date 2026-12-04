@@ -2,14 +2,8 @@
 revision = 1
 node = 1
 sequence_block = 4
-libraries = ["runtime_caller", "runtime_echo"]
-actions = [
-  { kind = "create", alias = "echo" }, { kind = "create", alias = "caller" },
-  { kind = "prepare", alias = "caller" }, { kind = "prepare", alias = "echo" },
-  { kind = "start", alias = "echo" }, { kind = "start", alias = "caller" },
-  { kind = "create", alias = "handoff" }, { kind = "prepare", alias = "handoff" },
-  { kind = "start", alias = "handoff" },
-]
+libraries = ["ace_fixture_bootstrap", "runtime_caller", "runtime_echo"]
+bootstrap = "ace_fixture_bootstrap"
 [budgets]
 workers = 4
 instances = 5
@@ -19,18 +13,42 @@ task_slots = 2
 polls_per_turn = 1
 control_slots = 4
 timeout_ms = 4000
-[[instances]]
+[echo]
 implementation = "test.echo"
-alias = "echo"
-config = "timer-init"
-[[instances]]
+mode = "timer-init"
+[caller]
 implementation = "test.caller"
-alias = "caller"
-manage = ["test.echo", "test.caller"]
-prepare_dependencies = ["echo"]
-config = "dependency"
-[[instances]]
+mode = "dependency"
+[handoff]
 implementation = "test.echo"
-alias = "handoff"
-manage = ["test.echo"]
-config = ""
+mode = ""
+
+[source]
+implementation = "test.caller"
+
+[child]
+implementation = "test.echo"
+
+[unclaimed]
+implementation = "test.echo"
+
+[rejected]
+implementation = "test.echo"
+mode = "reject"
+
+[not-ready]
+implementation = "test.echo"
+mode = "never-ready"
+
+[quota-a]
+implementation = "test.echo"
+
+[quota-b]
+implementation = "test.echo"
+
+[race]
+implementation = "test.echo"
+
+[guard-child]
+implementation = "test.echo"
+mode = "plain"

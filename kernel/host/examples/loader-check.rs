@@ -1,4 +1,4 @@
-//! 加载实际薄库并核对启动、故障和收尾；不需要网络，也不链接夹具实现。
+//! 加载实际薄库并核对启动、故障和收尾；集群子场用隔离回环，不链接夹具实现。
 #[path = "loader-check/exchange.rs"]
 mod exchange;
 use abi_stable::std_types::{
@@ -41,6 +41,7 @@ static HOST: HostApi = HostApi {
     invoke,
     wake,
     startup_peer_check: RNone,
+    streams: RNone,
 };
 // 这是测试驱动的受控通知和观测点，不建立真实监听器、pending 或调度线程。
 extern "C" fn invoke(ctx: u64, op: HostOp<'_>, slot: &mut LocalSlot) -> HostResult {
@@ -48,7 +49,7 @@ extern "C" fn invoke(ctx: u64, op: HostOp<'_>, slot: &mut LocalSlot) -> HostResu
         return HostResult::status(s);
     }
     match op {
-        HostOp::NetListen(Transport::Tcp, _) => {
+        HostOp::NetListen(_, _) => {
             return HostResult {
                 value: LISTENER.id,
                 generation: LISTENER.generation,
@@ -83,15 +84,9 @@ extern "C" fn wake(ctx: u64, token: u64) {
 fn control(actor: &mut Instance, event: Control<'_>) -> Status {
     actor.control(event, &mut RNone).status
 }
-// 同一实际 Watchdog 已获测试依赖地址，但宿主没有 v1 能力时不得退回普通订阅。
+// 同一实际 Watchdog 已获测试依赖地址，但宿主没有 启动检查能力时不得退回普通订阅。
 fn unsupported_startup_peer_check(registry: &Implementations, ids: &mut Identity) {
-    extern "C" fn resolve_only(key: u64, op: HostOp<'_>, slot: &mut LocalSlot) -> HostResult {
-        if matches!(op, HostOp::ResolvePrepared(_)) {
-            return HostResult {
-                value: (1 << 48) | 1,
-                ..HostResult::status(Status::OK)
-            };
-        }
+    extern "C" fn track_subscription(key: u64, op: HostOp<'_>, slot: &mut LocalSlot) -> HostResult {
         if matches!(op, HostOp::ServiceSubscribe(_)) {
             UNEXPECTED_CALLS.fetch_add(1, SeqCst);
         }
@@ -103,12 +98,12 @@ fn unsupported_startup_peer_check(registry: &Implementations, ids: &mut Identity
         Status::FAULTED
     }
     static ABSENT: HostApi = HostApi {
-        invoke: resolve_only,
+        invoke: track_subscription,
         ..HOST
     };
     static DIFFERENT: HostApi = HostApi {
         startup_peer_check: RSome(&StartupPeerCheck {
-            version: 2,
+            version: STARTUP_PEER_CHECK_VERSION - 1,
             check: other_version,
         }),
         ..ABSENT
@@ -123,7 +118,15 @@ fn unsupported_startup_peer_check(registry: &Implementations, ids: &mut Identity
         let mut actor = registry
             .create("watchdog", args, IngressGrants::default())
             .unwrap();
-        assert_eq!(control(&mut actor, Control::Prepare), expected);
+        let targets = [StartupTarget {
+            alias: "gate".into(),
+            address: (1 << 48) | 1,
+            running: false,
+        }];
+        assert_eq!(
+            control(&mut actor, Control::Prepare(StartupTargets::new(&targets))),
+            expected
+        );
         assert!(!actor.is_running());
     }
     assert_eq!(UNEXPECTED_CALLS.load(SeqCst), 0);
@@ -147,7 +150,10 @@ fn deferred_prepare(actor: &mut Instance, peer: WireContract) {
             RSlice::from_slice(&[]),
         ))
     };
-    assert_eq!(control(actor, Control::Prepare), Status::PENDING);
+    assert_eq!(
+        control(actor, Control::Prepare(StartupTargets::EMPTY)),
+        Status::PENDING
+    );
     assert_eq!(control(actor, Control::Poll(1)), Status::NOT_READY);
     assert_eq!(
         control(actor, Control::LifecyclePoll(Start, 1)),
@@ -235,6 +241,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return runtime_check(manifest, dir);
     }
+    if let [mode, manifest, dir, identity] = paths.as_slice()
+        && mode == Path::new("stop-members")
+    {
+        return stop_members(manifest, dir, identity);
+    }
     if let [mode, input, output, libraries @ ..] = paths.as_slice()
         && mode == Path::new("exchange")
     {
@@ -308,20 +319,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let manifest = Manifest::read(Path::new("config/server.toml"))?;
     manifest.check(&registry)?;
-    let gate = manifest.ingress_grants("gate").unwrap();
-    let peer = manifest.ingress_grants("members").unwrap();
-    registry.check_bindings(&[
-        ("gateway", Some("gateway")),
-        ("gateway", Some("gateway")), // 同角色可有多个实例，不等于多授一个节点管理权。
-        ("watchdog", Some("watchdog")),
-        ("cluster", Some("cluster")),
-        ("test.policy", None),
-    ])?;
-    assert!(
-        registry
-            .check_bindings(&[("gateway", Some("gateway"))])
-            .is_err()
-    );
+    let gate = manifest.ingress_grants("gateway").unwrap();
+    let peer = manifest.ingress_grants("cluster").unwrap();
     let dir = tempfile::tempdir()?;
     let p = dir.path().join("identity");
     let node = NonZeroU16::MIN;
@@ -347,24 +346,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         ),
     ] {
         let mut actor = make(role, config, none).unwrap();
-        assert_eq!(control(&mut actor, Control::Prepare), Status::NOT_READY);
+        assert_eq!(
+            control(&mut actor, Control::Prepare(StartupTargets::EMPTY)),
+            if role == "gateway" {
+                Status::NOT_READY
+            } else {
+                Status::NOT_FOUND
+            }
+        );
         assert!(!actor.is_running());
     }
     assert!(matches!(make("cluster", b"", none), Err(Status::NOT_READY)));
     assert!(matches!(
-        make("test.policy", b"reject", none),
+        make("test.policy", b"mode='reject'", none),
         Err(Status::DENIED)
     ));
     assert!(matches!(
-        make("test.policy", b"panic-create", none),
+        make("test.policy", b"mode='panic-create'", none),
         Err(Status::FAULTED)
     ));
     assert_eq!(DESTROY.load(SeqCst), 0);
     let mut a = make("test.policy", b"", gate).unwrap();
     assert_eq!(a.address().sequence(), 6);
-    let mut b = make("test.policy", b"deferred", peer).unwrap();
+    let mut b = make("test.policy", b"mode='deferred'", peer).unwrap();
     assert_ne!(a.address(), b.address());
-    let mut c = make("test.policy", b"panic-poll", none).unwrap();
+    let mut c = make("test.policy", b"mode='panic-poll'", none).unwrap();
     let methods = registry
         .descriptors()
         .find(|d| d.implementation == "test.policy")
@@ -395,14 +401,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         request: out,
     };
     for (actor, deferred) in [(&mut a, false), (&mut b, true), (&mut c, false)] {
-        assert_eq!(control(actor, Control::Start), Status::NOT_READY);
+        assert_eq!(
+            control(actor, Control::Start(StartupTargets::EMPTY)),
+            Status::NOT_READY
+        );
         if deferred {
             assert_eq!(actor.message(msg, &mut RNone), Status::NOT_READY);
             deferred_prepare(actor, methods[1].wire);
         } else {
-            assert_eq!(control(actor, Control::Prepare), Status::OK);
+            assert_eq!(
+                control(actor, Control::Prepare(StartupTargets::EMPTY)),
+                Status::OK
+            );
         }
-        assert_eq!(control(actor, Control::Start), Status::OK);
+        assert_eq!(
+            control(actor, Control::Start(StartupTargets::EMPTY)),
+            Status::OK
+        );
         assert!(!actor.is_running());
         assert_eq!(control(actor, Control::Poll(1)), Status::NOT_READY);
         actor.publish().unwrap();
@@ -504,6 +519,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "三角色真实装载且未假报 ready；所属事件唤醒 Pending、入口令牌与无体错误、独立发布、隔离／迁移、失败不复用地址、Stopping 仅清理、Faulted 专用取消、cancel/destroy 各 3 次"
     );
+    Ok(())
+}
+
+// 原 cluster-smoke 的 C 节点：本机父进程只可触发一次固定原槽的正常停止，EOF 再回收节点。
+fn stop_members(manifest: &Path, dir: &Path, identity: &Path) -> Result<(), Box<dyn Error>> {
+    use ace_server_host::runtime::Node;
+    use std::io::{self, Read};
+
+    let m = Manifest::read(manifest)?;
+    if !m.ingress_grants("members").is_some_and(|g| g.peer_control) {
+        return Err("夹具 members 缺少原 peer_control 授权".into());
+    }
+    // SAFETY: 仅由回环脚本传入本次自己构建的同版受信库。
+    let libs = unsafe { Implementations::load_startup(&m.library_paths(dir)) }?;
+    let node = Node::start(&m, libs, identity)?;
+    let members = node.resolve("members").ok_or("members 未发布")?;
+    println!("清单实例已发布");
+
+    let mut input = io::stdin().lock();
+    let mut byte = [0];
+    input.read_exact(&mut byte)?;
+    assert_eq!(&byte, b"S", "仅接受本次的一次 members 停止触发");
+    let before = node.usage().0;
+    node.stop(members)
+        .map_err(|s| format!("停止原 members 实例：{s:?}"))?;
+    let after = node.usage().0;
+    assert!(node.resolve("members").is_none());
+    assert_eq!(before, after + 1);
+    println!(
+        "fixture members Gone address={} actors={before}->{after}",
+        members.bits()
+    );
+
+    assert_eq!(input.read(&mut byte)?, 0, "实例停止后只接受 EOF");
     Ok(())
 }
 

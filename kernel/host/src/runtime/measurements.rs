@@ -100,7 +100,7 @@ fn actor_rpcs() {
     let ids = dir.join("identity");
     crate::identity::provision_new(&ids, m.node).unwrap();
     let node = Node::start(&m, libs, &ids).unwrap();
-    let single = m.instances.len() == 1;
+    let single = m.services.len() == 1;
     let shape = env::var("ACE_LOAD").unwrap();
     let caller = |i| {
         node.resolve(&if single {
@@ -180,7 +180,7 @@ fn actor_rpcs() {
     let c = counts(caller(0));
     let e = counts(echo(0));
     let calls = (total + BATCH * PRODUCERS) as u64;
-    let expected = if m.instances[0].config == "measure-local" {
+    let expected = if m.services["echo0"].private["mode"].as_str() == Some("measure-local") {
         0
     } else if single {
         2 * calls
@@ -191,10 +191,10 @@ fn actor_rpcs() {
         (c[0], c[1], e[0], e[1]),
         (expected, expected, expected, expected)
     );
-    assert_eq!(node.usage(), (m.instances.len(), 0, 0));
+    assert_eq!(node.usage(), (m.services.len(), 0, 0));
     println!(
         "rpc actors={} workers={} producers={PRODUCERS} batch={BATCH} warmup={} observed_queue_peak={} observed_pending_peak={} caller_counts_and_last_bytes={c:?} echo_counts_and_last_bytes={e:?} single_library={single}",
-        m.instances.len(),
+        m.services.len(),
         m.budgets.workers,
         BATCH * PRODUCERS,
         peaks.0,

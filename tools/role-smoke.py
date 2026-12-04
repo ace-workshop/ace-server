@@ -14,7 +14,7 @@ import time
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--base-release", type=Path, help="只读：同布局的已验收 host 和三默认库；必须在本次 Cargo target 之外")
+parser.add_argument("--base-release", type=Path, help="只读：同布局的已验收 host、默认引导和三默认库；必须在本次 Cargo target 之外")
 parser.add_argument("--results", type=Path, default=os.environ.get("ACE_SMOKE_RESULTS"), help="已有的结果父目录；其下为本次新建专属目录")
 args = parser.parse_args()
 os.chdir(Path(__file__).resolve().parents[1])
@@ -60,7 +60,7 @@ def snapshot(paths):
 
 
 base = (args.base_release or target / "release").resolve()
-invariants = [base / "ace-server-host", *(base / library("ace_service_" + role) for role in ("gateway", "watchdog", "cluster"))]
+invariants = [base / "ace-server-host", base / library("ace_bootstrap"), *(base / library("ace_service_" + role) for role in ("gateway", "watchdog", "cluster"))]
 original = snapshot(invariants) if args.base_release else None
 # 保留 ABI、运行时、两种传输、原多节点和启动对端的全部断言。
 run("sh", "tools/smoke-abi.sh", env=dict(os.environ, ACE_SMOKE_RESULTS=str(work)))
@@ -97,6 +97,11 @@ alt.mkdir()
 for deploy, source in ((ace, target / "release"), (alt, fixed / "release")):
     for name in ("ace-test-client", library("ace_fixture_player"), *("examples/" + library("runtime_" + n) for n in ("caller", "echo"))):
         stage(source / name, deploy / name)
+    for name in (library("ace_bootstrap"), library("ace_fixture_bootstrap")):
+        if not (deploy / name).exists():
+            stage(target / "release" / name, deploy / name)
+    stage(target / "release" / library("ace_fixture_bootstrap"), deploy / "examples" / library("ace_fixture_bootstrap"))
+stage(target / "release" / library("ace_fixture_policy"), ace / library("ace_fixture_policy"))
 for name in ("bounded_gateway", "policy_watchdog", "export_cluster", "incompatible_watchdog"):
     stage(variants / "release/examples" / library(name), ace / library(name))
 for name in ("fixed_gateway", "fixed_watchdog", "fixed_cluster", "policy_watchdog"):
@@ -109,22 +114,36 @@ for old, new in [("gateway", "bounded_gateway"), ("watchdog", "policy_watchdog")
     assert sha(ace / library("ace_service_" + old)) != sha(ace / library(new))
 
 
+loader_check = target / "release/examples/loader-check"
+
+
 def case(deploy, script, option, choice):
     output = work / (script + "-" + choice)
     output.mkdir()
-    run(sys.executable, "-B", f"tools/{script}-smoke.py", deploy, output, option, choice, timeout=180)
+    old = os.environ.get("ACE_BOOTSTRAP_ABI2_LIB") if choice == "assembly" else None
+    old_args = ("--old-native-lib", old) if old else ()
+    cluster_args = ("--loader-check", loader_check) if script == "cluster" else ()
+    run(sys.executable, "-B", f"tools/{script}-smoke.py", deploy, output, option, choice, *old_args, *cluster_args, timeout=180)
     # 取实际交给 host 的清单与库目录，而非从 case 名推测装载了哪几个文件。
     for cfg in sorted(output.glob("**/node.toml")):
-        root = cfg.parent.parent / "lib" if script == "cluster" or cfg.parent.name == "manifest-not-ready" else deploy
+        name = cfg.parent.name
+        if name in ("old-native", "mixed-native"):
+            root = cfg.parent.parent / "mixed-libs"
+        elif script == "cluster" or name == "manifest-not-ready":
+            root = cfg.parent.parent / "lib"
+        else:
+            root = deploy
         # 这些脚本生成的 libraries 恰为一行 JSON 字符串数组；TOML 的权威解析仍在 host。
         listing = next(line.split("=", 1)[1] for line in cfg.read_text().splitlines() if line.partition("=")[0].strip() == "libraries")
         libs = [root / library(n) for n in json.loads(listing)]
         paths = [deploy / "ace-server-host", *libs]
+        if script == "cluster" and name == "3":  # C 的最后一代经 loader-check 启动同一清单。
+            paths.append(loader_check)
         (cfg.parent / "deployment.sha256").write_text(snapshot(p.resolve(strict=True) for p in paths))
 
 
 # 补同一固定 codec 的独立 caller/echo：含单独选择的 Local 请求 / Bytes 响应。
-run(target / "release/examples/loader-check", "runtime", "tests/fixtures/runtime.toml", alt / "examples")
+run(loader_check, "runtime", "tests/fixtures/runtime.toml", alt / "examples")
 case(ace, "player", "--case", "default")
 case(ace, "player", "--case", "gateway")
 case(ace, "player", "--case", "watchdog")

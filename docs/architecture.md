@@ -22,6 +22,7 @@ services/<role>/plugin → services/<role>（泛型实现） → 所需 services
                                                           └→ protocols/codec
 kernel/host → kernel/abi（native） → kernel/local → abi_stable
             → protocols/net、kernel/transport（共享原生 KCP 消息适配）
+services/bootstrap → sdk（一次性 Rust 启动薄库，host 只在启动时装载）
 tools/test-client → kernel/transport、protocols/example、protocols/net、protocols/codec（不依赖 host/SDK）
 ```
 
@@ -30,13 +31,13 @@ tools/test-client → kernel/transport、protocols/example、protocols/net、pro
 | 层 | 当前能核对的行为 | 尚不提供 |
 | --- | --- | --- |
 | 纯协议 / codec | 8 字节服务地址、公共／内部帧预检与解析、分域固定引导；typed 方法静态装配、有界 ace packed、双向 golden | socket、KCP 核心驱动与连接状态机 |
-| host | 装载、持久发号、每实例唯一的多线程可迁移 driver；本地路由、pending/完成/额度、动态管理、timer、终态订阅，按 owner 分发的 TCP/KCP socket 事件以及有代次的节点 TCP 数据路由 | 成员算法、玩家准入策略 |
-| SDK | `Actor<S>` 驱动有界 Send Future；typed/raw 调用、自动回复与 ticket Future；独立的请求/响应表示，捕获回调 panic 并专用取消 | 网络角色的业务实现 |
+| host | 装载、持久发号、每实例唯一的多线程可迁移 driver；本地路由、pending/完成/额度、动态管理、timer、终态订阅，按 owner 分发的 TCP/KCP socket 事件、按实例/端点授权的原始字节流以及有代次的节点 TCP 数据路由 | 成员算法、玩家准入策略 |
+| SDK | `Actor<S>` 驱动有界 Send Future；typed/raw 调用、自动回复与 ticket Future、受管原始流及连接驱动槽；独立的请求/响应表示，捕获回调 panic 并专用取消 | 网络角色的业务实现 |
 | 服务 | `Gateway<C>` 双传输路由、`Watchdog<C>` 准入及绑定、`Cluster<C>` 单 seed 目录、重连和显式远端解析；三个默认薄库选用 AceCodec | 生产登录鉴权、运行中换库 |
 
-`config/server.toml` 将实现文件、实例/别名、角色、特殊入口授权、预算和 create/prepare/start 顺序分开。角色可由多个兼容实例承担；节点控制权只授给一个配置实例，不随角色名自动转移。`inspect-manifest` 解析有大小上限的 TOML，校验动作顺序，再对照实际库核对角色版本和 codec；只检查，不创建实例或端口。
+`config/server.toml` 的 `libraries` 发现同一受信目录内的预编译库，`bootstrap` 选择其中唯一的启动入口。服务表名是引导预留和普通创建使用的配置键，默认同时用作实现键和运行别名；`implementation` 可另选实现，`alias` 只覆写运行别名，剩余私有项只交给该服务。默认引导按实现键预留 `[cluster]`、`["example.player"]`、`[watchdog]`、`[gateway]`，运行别名仍是 `members`、`player`、`sessions`、`gate`；带点的实现键用引号写成一张字面键表。`[created-player]` 用 `implementation = "example.player"` 为同实现提供第二套配置，列出库或服务表不自动创建实例。节点控制权只授给一个原配置槽，不随角色或同名实例转移。`inspect-manifest` 核配置、当代根布局、真实服务／入口声明及同方法 wire 契合，不执行入口、不发号、不构造或监听。
 
-流程：宿主启动 → 用上游基于 libloading 的入口映射每个文件 → 核验布局与角色 → 允许用已装载实现创建实例。Prepare、Start 和宿主管理方发布全部完成前拒绝普通消息。Pending 可接收该动作所属的监听、节点控制等依赖事件，只能经匹配的生命周期 poll 收尾。Stopping 的有限终结通知走专用清理入口；Faulted 连该入口也跳过。插件取消和最终析构之间留给宿主清理额度，二者均不恢复普通 Future。详见[实例阶段与所有权](plugin-abi.md)。节点运行时驱动这些片段；全局步骤另由[部署配置](#部署与有界关闭)决定。
+`Node::start` 与 CLI 用同一同步入口。它先按编排顺序预留真实原槽、封住集合，再推进 Create／Prepare／Start；无入口 Actor 或常驻控制面。宿主在账本锁内核原槽和阶段，每动作独立计时，等待 driver 不持锁；Start 按原 key 认领，才交真实地址。Prepare／Start 只在同步回调内借用该动作指定的确址，不从活别名补项。Pending 可接收该动作所属的监听、节点控制等依赖事件，只能经匹配的生命周期 poll 收尾。所有原槽仍 Running 且动作成功才开放节点业务。Stopping 的有限终结通知走专用清理入口；Faulted 跳过它。取消和析构都不恢复普通 Future。详见[实例阶段与所有权](plugin-abi.md)。
 
 ## 本机 Actor 与管理
 
@@ -44,8 +45,9 @@ tools/test-client → kernel/transport、protocols/example、protocols/net、pro
 
 - 每个业务 mailbox 使用 `ArrayQueue`，同一 driver 是唯一消费者。准入/停止用短账本临界区裁决；**不是整条路径无锁**。独立的 `Notify` 唤醒只提示重新检查，真实消息、完成、timer、管理和订阅有各自的有界记录。队首 send 遇入站任务满时保留，不反复尝试；request 可以异步终结为 Busy。每轮最多推进一个业务输入、一个优先控制事件以及一批实际 Future poll。
 - `[budgets]` 分别指定 `mailbox_entries`、`payload_bytes`、`task_slots`、`polls_per_turn`。可选 `workers`（默认 2）、`instances`（128）、`control_slots`（每实例每类 64）、`timeout_ms`（30 000，RPC/初始化和单次 timer 参数上限）。这些是本地起步值，不是吞吐目标。还限制配置的总邮箱槽/控制槽乘积及总负载预算，防止一份很短的清单要求超大预分配。固定元数据和受管负载分别限额，不把进程 RSS 解释为配额。
-- 配置实例的 `manage = ["实现键", ...]` 是本地 create/stop 范围，默认空；动态实例不继承创建者的能力。`prepare_dependencies` 在 Prepare 中允许解析已创建的指定依赖地址并订阅其本地终态，不授予提前投递权。别名在创建前预留；动态结果可通知但不等于交付，`create_service` Future 最后一次 poll 成功认领后才看到 Running 地址。drop、创建者先停、动作失败/超时均不会发布未认领实例。停止后再次创建得到新地址。
-- deadline 和普通 timer 使用 Tokio 单调计时，无每次 RPC 单独 spawn 的超时任务。一个 timer 只保留一个到期记录；周期漏过多次不补发一串事件。后台可撤销的 `Timer::tick()` 与 raw 控制事件都按代次核对。订阅本地实例时重复登记同一目标合并；未取消且仍存活者收到一次终态，正在终结可取得快照，已回收返回 NotFound。
+- `ctx.create_service(name)` 从已装载实现按同一命名配置创建普通实例，不查创建白名单。不继承原槽保护。别名在创建前预留；动态结果可通知但不等于交付，`create_service` Future 最后一次 poll 成功认领后才看到 Running 地址。drop、创建者先停、失败或超时均不会发布未认领实例；已认领的普通子不随创建者终结。服务只能自停，本机 `Node::stop` 可按确址收尾。停止后再次创建得到新地址。
+- 原启动槽可显式设 `guard_create_reply=true`，默认关、不继承。受保护创建只可在同步入站 request 接纳栈启动；最后的 Claim 先保留真实 Gone 额度再发布。未交付子绑定本节点原 owner/child、入站 pending 和期限；只有原正回复在本机完成槽或当前 peer 有界出口实际受理才移交，并不证明对端收悉。Busy 留原 owner；owner 终结不误停已移交子。原成功提交时若 owner 仍活着、但子或其订阅已失效，原调用以 Protocol 终结，SDK 不报告已提交；这不是 owner 的 Stopped。普通非 opt-in 的 ticket 契约不变。
+- deadline 和普通 timer 使用 Tokio 单调计时，无每次 RPC 单独 spawn 的超时任务。RPC 在宿主开始提交校验时锚定原 pending 截止；同机经过选路及邮箱仍用它，不从出队重算。进 native 接纳回调前复核尚未完成、取正的整毫秒余量（向下取整），不足 1 ms 不进入业务。单向仍为零。一个 timer 只保留一个到期记录；周期漏过多次不补发一串事件。后台可撤销的 `Timer::tick()` 与 raw 控制事件都按代次核对。订阅本地实例时重复登记同一目标合并；未取消且仍存活者收到一次终态，正在终结可取得快照，已回收返回 NotFound。
 - `Node::reply_port` 是**受本机管理方控制的有限字节入口/回复出口**，不是网络准入。一次入站绑定端口代次、源节点／地址、目标、会话、方法与期限。成功出口满时 SDK 保留本次编码结果、等待合并的 `ReplyWritable` 或期限，不重跑 handler；无体错误另占预留槽。它与 socket 有独立预算，也不冒充节点路由。真实 listener、代次、输入及出口见[原生传输](transport.md)。
 
 [可运行清单](../tests/fixtures/runtime.toml) 使用三个真实实例、两份测试实现，并非三个内置角色。工具与故障断言见 `tools/smoke-abi.sh` 和 `kernel/host/src/runtime/tests.rs`。并行屏障、环形槽复用或 codec 计数不能当作吞吐／延迟比较。
@@ -57,11 +59,41 @@ tools/test-client → kernel/transport、protocols/example、protocols/net、pro
 一次 poll Pending → driver 可取下一条输入；Waker 只标就绪 → 下一轮在任意 worker 串行推进
 ```
 
-本地选路先核对方法、codec 三元组和双摘要。宿主对两端注册的请求／响应布局分别做双向兼容检查；同一对已装载实现、同一方法和回复模式复用选路结果。它不是投递许可：提交时仍须核对活实例、入口权限、实际对象的声明与容量，并预留 pending／回复额度，再移动对象或接纳字节。结果经唯一 reply token 回到 caller 的完成槽，不在调用栈重入。远端先 `Resolve(node, alias)`，两向均走 Bytes：源 host 有界出口 → 目标 host 独立申请邮箱和回复槽 → 目标 Actor → 原 peer 代次回复。控制器不代理业务。见[完整选路及计费](plugin-abi.md)和[节点路由](cluster.md)。
+本地 `Context::send`／`call` 可直接传地址，也可传本机别名；后者同步查一次 Running 地址，随后与直接地址一样只走精确选路，别名复用不重投。选路先核对方法、codec 三元组和双摘要。宿主对两端注册的请求／响应布局分别做双向兼容检查；同一对已装载实现、同一方法和回复模式复用选路结果。它不是投递许可：提交时仍须核对活实例、入口权限、实际对象的声明与容量，并预留 pending／回复额度，再移动对象或接纳字节。结果经唯一 reply token 回到 caller 的完成槽，不在调用栈重入。远端先 `Resolve(node, alias)`，两向均走 Bytes：源 host 有界出口 → 目标 host 独立申请邮箱和回复槽 → 目标 Actor → 原 peer 代次回复。控制器不代理业务。见[完整选路及计费](plugin-abi.md)和[节点路由](cluster.md)。
+
+### 外部字节流的 owner
+
+不经 Gate 分帧或 peer 握手。宿主将私有服务表的 `streams` 与**原创建槽和实现**一同绑定到 driver（不是角色特权或按 alias 重新授权）。该 driver 的同步调用在同一 Tokio runtime 上直接 poll 宿主持有的 socket／连接动作，系统 I/O 时不持节点账本锁。反应器只通知 owner 的有界就绪记录；`Actor` 的 `accept`／`stream_dial` 在交付连接前从本实例原任务集预留名额，只向已登记的协议任务交出流。关闭 socket 不代表协议任务已完成；任务仍用原队列、poll 预算和 Cancel。连接槽、驱动槽、普通任务和网络预算的关系见[传输](transport.md#受管原始-tcp-字节流)。服务端协议、TLS 和外部系统身份均不由 host 解释。
+
+### 原启动槽的实表与输入
+
+显式本机启动器可[取启动实表并选择本槽 V1 输入](plugin-abi.md#可选的本槽启动构造)。实表由发布锁内的原 key 记录取得，不由活别名补齐，也不包括普通动态子。所选槽由唯一 driver 持有读端至同库专用构造实际返回；普通构造和动态子无此输入，bootstrap 与宿主不解释管道内容。原四槽夹具只验证本机 API→ACE 固定边，不等价于 HTTP/TLS 或 PG。
+
+### 可选的 HTTP/1 固定边适配
+
+`ace-api/http1` 单独选编 Hyper 1.13.0 的 `server,http1`；不会给默认清单、默认编译的 `ace_service_api` 或原四槽夹具增加监听。I 的 `mac-mtls` 试件只在明确选择的配置中，用同次 V1 安装的 `ApiRoute`、本槽的受管监听权及本批受保护签发材料接线。每槽独占原监听和连接容量，先核材料和自己的 V1，缺失或不符不开该口。监听、已认证流与已验证凭据都没有普通构造器；配置、回环来源和转发头本身不产生身份。
+
+原 `ManagedListener::accept` 成功的同一次 driver poll 即固定 `D = 接入时刻 + min(5000 ms, 部署上限)`，在已登记协议任务触碰流前占用 SDK 单次 timer。计时失败只回收这条已接纳的流，不认证或读包。Hyper 的 `serve_connection`、末跳认证、读头/包、原 RPC 和回包在这一个任务、同一截止内推进，无额外 runtime、keep-alive 或协议升级。不用请求声明改期限；不足最后一整毫秒不提交 ACE。到期或撤流只终结本地工作，不推出远端事务状态或重写。
+
+I 试件在原流内以 rustls 0.23.45 / tokio-rustls 0.26.5 做 TLS 1.3 完整双向握手，禁恢复和早期数据；客户端核本批 HTTP CA 及服务器 DNS SAN。三口共享本批客户端 CA，握手完成且 SNI 匹配后，仅以**该连接**经链、持钥、时效核验的首叶匹配登记的受众、scope 与有效期。链尾不能代替首叶；不读转发头或请求自报，不增加 Tokio runtime 或明文口。
+
+认证后的受众、有效期和 scope 按原槽检查：`a-app` / `p2-app-read`、`a-third` / `p2-third-read` 仅 `GET /p2/value`，沿原 `ReadKey` 双 Bytes / Player(None)；`a-admin` / `p2-admin-write` 仅 `PUT /p2/value`，沿原 `WriteKey` typed Service。把只读证明送到写端返回 403，不提交 RPC。适配只收这一条路径、不收其他键或目标；解析缓冲 8192 B、头最多 32 项／4096 B，PUT 的累计 body 和成功结果各至多 1024 B，GET 无体。中性整数转换只属 opt-in 试件，不是对外编码或凭据格式。内存用例不代表真实认证、监听或组合实物通过。
+
+### 可选的 KV → PostgreSQL 固定边
+
+`ace_service_pgsql` 是独立薄库；协议 `ace-role-pgsql` 不链接 SDK、host 或 Tokio。原四槽清单、`1601/1602`、API 来源和入口不变。只有选中启用 `ace-fixture-player/pgsql` 的库和 `p2-keyed-int-pg-v1` 模式才走 PG，不回落为内存值。同机变体用原夹具引导，按 `a-pg → a-kv → a-app → a-third → a-admin` 启动。固定双节点变体沿用同一预编译夹具引导：A 为成员、KV、三个 API 五原槽，B 为成员、PG 两原槽。缺任一所选槽或混入另一 I 变体的槽即拒绝。各节点仍在首个 Create 前预留全部所选原槽；`configured` 不授拨号或收件权，也不增加引导入口。
+
+部署者须核获准清单中的 PG 独占 **dial** 槽、实库和各节点原槽的 V1 读端。`tools/api_entry_smoke.py` 的 `publication(..., PG_SLOTS)` / `packets(..., pg=True)` 只为同机变体核表和生成交接字节；双节点由调用方将两份实表与活 PID 绑定到同批启动；`two_node_handoff` 核两表的 PID、node、boot、原槽、实现与确址，仅用本机对应原管道逐槽一次写完并关闭至 EOF。成员槽不取 V1；此入口不启动进程或授权端点。`a-kv` 整份核原三条入边和选定 PG 出边，PG 整份只装 `a-kv`；缺项、错项或多余行都不安装。PG 入站还须同时匹配实际来源地址、`Service`、方法 `1603/1604`、codec 三元组、请求／响应摘要及有期限请求，之后才解码和借池。入参仅余量和写值，不传 SQL、键、目标或身份。
+
+PG 私有配置必填 `mode`（原槽 `a-pg` 或 `b-pg`）、`dial_slot`、`pool_connections`、`request_limit_ms`、`database`、`user`、`password_env`、`tls_name` 和 `ca_pem`。获准部署注入明确命名的认证值和单个可信 CA 证书；不使用默认服务、DSN、系统 CA 或 DNS 拨号。`connect_raw` 在 `ManagedStream` 上强制 PG TLS，rustls 校验此 CA 和该 DNS 主机名（仅 TLS 1.3）。配置或 V1 未通过不拨出，且安装摘要仅表示固定边和本地配置已安装，不证明迁移、TLS 或 DB ready。运行身份与迁移身份分开；隔离 schema 的[合成迁移](../services/pgsql/fixtures/migrations/1_keyed_int.sql)由部署侧一次性 SQLx 0.9.1 `Migrator` 按[独立锁](../tools/p2-i-migrator/Cargo.lock)核验并执行，服务从不发 DDL。迁移子进程只读本批私有 CA 文件，禁继承额外证书目录，仍以 `VerifyFull` 核固定 PG 主机名。
+
+deadpool 只管理有限借出槽，不启用运行时或池内时钟；`Client` 的请求、`connect_raw` 及匹配 `Connection` 全由原 Actor 和受管协议槽交替推进。SDK 原入站截止、向下取整的请求余量和本地限额取最早者，借池、认证和 SQL 共用该截止，不续期。每个连接的 PG/TLS 接收累计另受实例有限字节上限约束，不等同于一行成功响应的 1024 B 上限。参数化 SQL 只操作 `p2-int-1`；写在同一借出连接确认事务提交才回成功。失败、到期、协议不净或未知连接不归池，撤原流而不等远端清理。若提交未确认或写回执丢失，只读同一权威键对账，不自动重写。
+
+`mac-witness` 默认关闭；选编后观察原槽 `a-pg`，`b-pg` 的观察仅在 Linux x86_64 上启用。见证记录原连接的 Close 和同步回执状态，不据此断定事务结果。[Mac 见证入口](../tools/p2_i_mac_smoke.py)是专用回环夹具，不进入正式门。标准门只测试相关契约、负例和 PG 实库装载，不验证真实池复用、事务、迁移、TLS 链路或两实体机组合；实物证据只归所测版本。
 
 ## 部署与有界关闭
 
-默认[清单](../config/server.toml)先启动成员控制器和业务，再准备 Gate、建立 Watchdog 对精确 Gate 的终态订阅，最后启动 Gate。先等两监听，再由总清单的发布开放接入。运行中的配置由一次 `run-manifest` 固定，不做在线重载。`[shutdown]` 的两组**清单别名**各自按顺序停止：
+默认[引导](../services/bootstrap/src/lib.rs)先预留全部原槽，启动成员控制器和业务，再准备 Gate、建立 Watchdog 对精确 Gate 的终态订阅，最后启动 Gate。先等两监听，再由总清单的发布开放接入。运行中的配置由一次 `run-manifest` 固定，不做在线重载。`[shutdown]` 的两组**清单别名**各自按顺序停止：
 
 ```toml
 [shutdown]
@@ -72,19 +104,21 @@ timeout_ms = 5000
 stdin_stop = true
 ```
 
-`first` 与 `last` 之间是未列出的业务／策略及已认领的动态实例，按预留顺序的逆序收尾。未认领子实例也会回收；拥有者先停或其初始化期限先到时可以先行作废。动态实例即使用了一个已退役清单实例的旧别名，也在中间组。不按角色名猜顺序，操作者须用实际 alias 把接入放在前、依赖其清理的控制器放在后。重复／未知别名、非 `0 < cancel_after_ms < timeout_ms ≤ 60000` 均在装载前拒绝。省略本节时，两个列表为空，保留逆序及 stdin 行为，期限默认如上。无信号的失败启动按预留逆序回滚，不发布半节点。
+`first` 与 `last` 之间是未列出的业务／策略及已认领的动态实例，按预留顺序的逆序收尾。未认领子实例也会回收；拥有者先停或其初始化期限先到时可以先行作废。动态实例即使用了一个已退役清单实例的旧别名，也在中间组。不按角色名猜顺序，操作者须用实际 alias 把接入放在前、依赖其清理的控制器放在后。重复或格式无效的别名、不满足 `0 < cancel_after_ms < timeout_ms ≤ 60000` 的期限均在装载前拒绝。未在引导中实际预留的关闭别名，在首个 Create 封住原槽集合时拒绝，不进入构造。省略本节时，两个列表为空，保留逆序及 stdin 行为，期限默认如上。无信号的失败启动按预留逆序回滚，不发布半节点。
 
 1. CLI 在读完清单后、装载库及创建 runtime **之前**屏蔽进程的 SIGTERM；专用线程同步接收它，不依靠被阻塞的 Tokio worker。启动等待也可被打断。信号、发布后的 stdin 字节／EOF、节点析构复用一次单调期限，不随别名、重复信号或重试而重新计时。
 2. 在账本撤销 ready，拒绝新创建、未交付 ticket 的认领、外部会话及业务接纳。已在锁外的一个片段不能抢占；不再启动下一段普通 handler。依序停 Gate 的监听/活连接；尚未轮到的 Watchdog 可收 Gate 的 `ResourceGone`，成员控制仍可处理清理。接着停业务／策略、Watchdog，最后 Cluster 的链路及路由。每个 driver 的 Cancel、额度回收、destroy 仍按[实例顺序](plugin-abi.md#哪些回调可进实例)执行；所有 Gone 后才关闭 runtime。
-3. 到 `cancel_after_ms` 仍未结束顺序收尾时，剩余实例进入 Faulted：停止普通清理，由**原 driver** 专用取消任务、释放资源和析构；即使在硬期限内返回，命令也报告超时、非零退出。到 `timeout_ms` 仍不能退出（如 native 回调不让出），独立期限线程对**本进程** fail-stop，不从另一线程 destroy，不报告已排空。服务管理器应留出超过硬期限的停止窗口。
+3. 到 `cancel_after_ms` 仍未结束顺序收尾时，剩余实例进入 Faulted：停止普通清理，由**原 driver** 专用取消任务、释放资源和析构；即使在硬期限内返回，命令也报告超时、非零退出。退出前在剩余硬期限内刷新日志。到 `timeout_ms` 仍不能退出（包括 native 回调不让出或日志出口持续堵住），独立期限线程对**本进程** fail-stop，不从另一线程 destroy，不报告已排空。服务管理器应留出超过硬期限的停止窗口；截止时间不是实时调度保证。
 
-`kill -TERM "$host_pid"` 仅对本次启动、记录 PID 的专用进程使用。服务管理器通常将 stdin 接到空设备，此时设 `stdin_stop = false`；默认在发布后才读标准输入，不会用阻塞 stdin 卡住 SIGTERM。CLI 独占本进程的 SIGTERM；从正常信号处置启动，受信 native 不得更改掩码或处置。日志出口须能持续写入，截止时间不是实时调度保证。正常退出是有限清理、不是处理完全部业务、更不是对端收到最后一包。用 `python3 -B tools/player-smoke.py target/release --case shutdown` 实际发送 SIGTERM（须先有 release 产物和 `runtime_echo` 示例；`sh tools/smoke-abi.sh` 自动构建并执行）。
+Actor 与宿主的受管记录进入同一有界 FIFO，账本锁外只尝试入队，由独立线程依次写出（发布提示仍在 stdout，Actor/关闭记录仍在 stderr）。普通记录共 256 个排队槽；实际启动监听就绪及全局关闭中的终态/Closed 通知，其同步栈内的首条 Info 使用单独的有界额度。清单发布、`shutdown stop/gone` 和封口有宿主专用额度，不被普通记录挤掉；不是重新排序或丢弃旧记录来保新。满额计 `dropped_full`；关闭排完已接纳记录后，有丢失或输出错误时尽力报告 `log drained dropped_full=… output_errors=…`（后者为写入／刷新失败次数，首个错误种类另列）。输出错误使命令非零，即使 driver 已全部收回；硬期限到时可能来不及输出任何尾部记录。不会用慢出口拖住 Actor，也不会从开始刷新起重算期限。
+
+`kill -TERM "$host_pid"` 仅对本次启动、记录 PID 的专用进程使用。服务管理器通常将 stdin 接到空设备，此时设 `stdin_stop = false`；默认在发布后才读标准输入，不会用阻塞 stdin 卡住 SIGTERM。CLI 独占本进程的 SIGTERM；从正常信号处置启动，受信 native 不得更改掩码或处置。正常退出是有限清理、不是处理完全部业务、更不是对端收到最后一包。用 `python3 -B tools/player-smoke.py target/release --case shutdown` 实际发送 SIGTERM（须先有 release 产物和 `runtime_echo` 示例；`sh tools/smoke-abi.sh` 自动构建并执行）。
 
 ## 默认玩家路径
 
-[`config/server.toml`](../config/server.toml) 启动 seed 和样例业务 target，随后 Gate Prepare。Watchdog 在 Prepare 按 `gate_alias` 解析被显式授权的本地依赖，确认该地址部署了兼容的 Gateway、有玩家入口授权，且双方支持所需的 Open/Close 和 Bind/Kick，才订阅其终态并完成 Start。Gate 在 Start 按 `watchdog_alias` 核对实际 Running 的 Watchdog、双向方法及**该 Watchdog 对本 Gate** 的有效订阅，成功才申请 TCP、KCP。别名不必等于角色名；另一个同角色实例的订阅不能代替这项检查。宿主只执行[通用启动检查](plugin-abi.md)，不解析具体角色或服务私有配置。
+[`config/server.toml`](../config/server.toml) 装配 seed、样例业务及同一 Gate／Watchdog。Gate 在 Create 预留 TCP/KCP 监听槽；不绑定。Watchdog 在 Prepare 按 `gate_alias` 在引导提供的确址中选 Gate，核玩家入口授权、Open/Close 和 Bind/Kick 的双向实际声明，并订阅该 Gate 的 Gone。Gate 在 Start 按 `watchdog_alias` 核指定的真实 Running Watchdog、双向方法及**该 Watchdog 对本 Gate** 的有效订阅，成功才先后绑定 TCP、KCP。另一个同实现实例的订阅不能代替这项检查。宿主只执行[通用启动检查](plugin-abi.md)，不解析服务私有配置。
 
-两个 `ListenReady` 只表示该实例的两次绑定成功；宿主在所有清单动作成功、各实例仍运行后才允许玩家接纳。对端检查失败、订阅满或任一监听失败均不发布，先前绑定的 socket 随失败启动一并收回。
+两个 `ListenReady` 只表示两次实际绑定成功；宿主在所有原槽成功且仍 Running 后才允许玩家接纳。错配、订阅满或任一监听失败都不发布，已绑定的 socket 与原预留一并收回。
 
 1. Accepted 后 Gate 向它配置的 Watchdog 单向发送 `Open::Accepted`。首个应用帧须为公共 `Admission`；Gate 只解码此握手，向同一 Watchdog 提交 `Open::Handshake`。`admission_policy_alias` 缺席时仅接受示例 token `demo` 并使用 `default_target_alias`；存在时先 await `CheckAdmission`，只有 `Admitted{target}` 允许提交 `Bind`。超时、拒绝、策略不可用都关闭，不回退 demo。一次准入的 timer 在绑定、拒绝或提前断开时撤销。
 2. Gate 只接受配置 Watchdog 对**本代待准入连接**的 Bind，以及对本代连接的 Kick。本地目标先成功订阅终态，再建绑定；远端不建本地订阅，只在得到 `Stopped`、`NotFound`、`Unreachable` 等终态后关闭。`Online` 统计本 Gate 已接纳且尚未进入关闭的连接，仅允许配置的 `online_aliases` 查询。
@@ -153,7 +187,7 @@ stdin_stop = true
 
 ## 替换与 codec 装配
 
-`libraries` 决定启动时装载的文件基名，`implementation` 是该库声明的实现键，`role` 和 `grants` 分别决定角色与授权。保持 alias 或同步更新引用它的配置；重启部署，不支持热换。以[薄库示例](../tests/fixtures/policy/examples)为例：
+`libraries` 决定启动时装载的文件基名，原槽 `grants` 决定特殊入口授权。替换时保留引导预留的配置键；若新库的实现键不同，就在该表用 `implementation` 指定实际声明的键。别名变更须同步更新服务私有引用及关闭顺序；重启部署，不支持热换。以[薄库示例](../tests/fixtures/policy/examples)为例：
 
 | 文件基名 / 实现键 | 独立替换的行为 |
 | --- | --- |
@@ -161,7 +195,7 @@ stdin_stop = true
 | `policy_watchdog` / `example.policy-watchdog` | 必须配置外部策略；Bind 请求及 Ack 只宣告 Bytes。 |
 | `export_cluster` / `example.export-cluster` | 本机别名照常解析，只对远端导出 `echo`。 |
 
-只替换策略时**不用换任何角色库**：先启动实现 `CheckAdmission` 的外部实例，给 Watchdog 配 `admission_policy_alias` 指向它。换 codec 则**不能只改 TOML**：`fixed_gateway`、`fixed_watchdog`、`fixed_cluster` 用同一生产角色实现装配[固定字段 codec](../tests/fixtures/codec)，业务、角色调用方和 CLI 必须匹配。`python3 -B tools/role-smoke.py` 按阶段构建、固定并逐项复核部署产物。可用 `--base-release <只读 release 目录>` 指定同布局且支持本版清单的 host／三默认库，`CARGO_TARGET_DIR` 须为独立目录，`--results <已有目录>` 指定结果父目录。
+只替换策略时**不用换任何角色库**：先启动实现 `CheckAdmission` 的外部实例，给 Watchdog 配 `admission_policy_alias` 指向它。换 codec 则**不能只改 TOML**：`fixed_gateway`、`fixed_watchdog`、`fixed_cluster` 用同一生产角色实现装配[固定字段 codec](../tests/fixtures/codec)，业务、角色调用方和 CLI 必须匹配。`python3 -B tools/role-smoke.py` 按阶段构建、固定并逐项复核部署产物。可用 `--base-release <只读 release 目录>` 指定同布局且支持本版清单的 host／默认引导及三默认库，`CARGO_TARGET_DIR` 须为独立目录，`--results <已有目录>` 指定结果父目录。
 
 确切请求／响应见 [`golden.txt`](../tools/test-client/golden.txt)。样本数据为 ASCII `ACE`；默认 packed body 25 字节，夹具 `[0xf17,1,0]` 的 body 是 `03 00 00 00 41 43 45`。可在本仓根用公开 ace-serialize 提交 `4a18e69aef27d79c155a30bec4b13abb16c635b2` 的 Python 参考模型复核，不调用 Rust 产物，也不修改预期文件：
 

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ace-p2-i-migrator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+
+[dependencies]
+sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "migrate", "runtime-tokio", "tls-rustls-ring-native-roots"] }
+rustls-native-certs = { version = "=0.8.3", default-features = false }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt"] }

@@ -18,4 +18,5 @@ abi_stable.workspace = true
 ace-net-proto.workspace = true
 ace-codec.workspace = true
 ace-server-local.workspace = true
+libc = "0.2"
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }

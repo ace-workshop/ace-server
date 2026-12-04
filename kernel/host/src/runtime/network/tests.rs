@@ -229,8 +229,10 @@ fn dual_transport_real_owner() {
     )
     .unwrap();
     // 仅此验证进程启用可控闸门。
-    for instance in &mut manifest.instances {
-        instance.config = "network-probe".into();
+    for instance in manifest.services.values_mut() {
+        instance
+            .private
+            .insert("mode".into(), "network-probe".into());
     }
     let tmp = tempfile::tempdir().unwrap();
     let ids = tmp.path().join("identity");
@@ -241,6 +243,7 @@ fn dual_transport_real_owner() {
     let c = &node.core;
     let owner = node.resolve("owner").unwrap();
     let other = node.resolve("other").unwrap();
+    assert_eq!(node.usage().0, 2);
     let (a, o) = {
         let s = lock(&c.state);
         (s.key(owner.bits()).unwrap(), s.key(other.bits()).unwrap())
@@ -700,9 +703,13 @@ fn gateway_close_keeps_slot_until_watchdog_accepts() {
     start_trace();
     let dir = PathBuf::from(std::env::var_os("ACE_NETWORK_LIBS").unwrap());
     let cli = dir.join("ace-test-client");
-    let mut m =
-        Manifest::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.toml"))
-            .unwrap();
+    // 仅本次回环空闲端口，不与仓内示例的固定 seed 监听共用。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = probe.local_addr().unwrap();
+    drop(probe);
+    let text = include_str!("../../../../../config/server.toml")
+        .replace("44001", &endpoint.port().to_string());
+    let mut m: Manifest = toml::from_str(&text).unwrap();
     m.budgets.net_connections = 1.try_into().unwrap();
     m.budgets.workers = 4.try_into().unwrap();
     let tmp = tempfile::tempdir_in(&dir).unwrap().keep();
@@ -727,7 +734,6 @@ fn gateway_close_keeps_slot_until_watchdog_accepts() {
             g,
             wd.bits(),
             StartupPeer {
-                role: "watchdog".into(),
                 send_methods: (&[][..]).into(),
                 receive_methods: (&[][..]).into(),
                 require_player_entry: false,
@@ -771,7 +777,8 @@ fn gateway_close_keeps_slot_until_watchdog_accepts() {
     );
     // 目标声明了该服务方法但未标 client-callable。使用实际描述，不把未知方法当作权限验证。
     let private =
-        crate::loader::find_method(core.descriptor("example.player").unwrap(), 515).unwrap();
+        crate::loader::find_method(core.registry.descriptor("example.player").unwrap(), 515)
+            .unwrap();
     assert_eq!(
         core.select(g, target.bits(), private.wire, ReplyMode::RawBytes)
             .err(),

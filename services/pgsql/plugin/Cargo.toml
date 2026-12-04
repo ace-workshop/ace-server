@@ -1,0 +1,21 @@
+[package]
+name = "ace-service-pgsql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+mac-witness = ["ace-pgsql/mac-witness"]
+mac-witness-replacement = ["mac-witness", "ace-pgsql/mac-witness-replacement"]
+
+[dependencies]
+abi_stable.workspace = true
+ace-pgsql = { path = ".." }
+ace-server-sdk.workspace = true

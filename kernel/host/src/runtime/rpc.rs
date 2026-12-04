@@ -1,6 +1,11 @@
 use super::*;
 use crate::loader::find_method;
 
+// 所有宿主 RPC 截止由 Core::duration 限长。向下取整，零不能写入请求字段。
+pub(super) fn remaining_ms(deadline: Instant, now: Instant) -> Option<NonZeroU64> {
+    NonZeroU64::new(deadline.saturating_duration_since(now).as_millis() as u64)
+}
+
 // 只用常驻库的静态 Descriptor 地址标识实际注册，不解引用整数。每张表内方法键唯一。
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct RegisteredRoute {
@@ -46,6 +51,7 @@ impl WriteInterest {
     }
 }
 pub(super) struct Pending {
+    pub guarded_child: Option<u64>,
     pub caller: Caller,
     // 实例与 peer 代次从同一不回绕的 ID 域预留；remote 非空时 callee 是链路键。
     pub callee: u64,
@@ -98,13 +104,16 @@ impl Core {
         s: &State,
         key: u64,
         callee: (u64, Method),
-        r: Outbound<'_>,
+        reply: ReplyBudget,
+        deadline: Option<Instant>,
         ids: &mut Ids,
     ) -> Result<Option<(u64, u64, Pending)>, Status> {
-        if r.timeout_ms == 0 {
+        let Some(deadline) = deadline else {
             return Ok(None);
+        };
+        if deadline <= Instant::now() {
+            return Err(Status::TIMEOUT);
         }
-        let deadline = Instant::now() + self.duration(r.timeout_ms)?;
         if s.pending
             .values()
             .filter(|p| p.owner() == Some(key))
@@ -116,25 +125,25 @@ impl Core {
         let reserve = s
             .actor(key)?
             .budget
-            .reserve(r.reply.ceiling, self.b.payload_bytes.get())?;
+            .reserve(reply.ceiling, self.b.payload_bytes.get())?;
         let id = ids.issue()?;
         let token = ids.issue()?;
         Ok(Some((
             token,
             id,
             Pending {
+                guarded_child: None,
                 caller: Caller::Actor { key, id },
                 callee: callee.0,
                 method: callee.1,
                 remote: None,
-                reply: r.reply,
+                reply,
                 deadline,
                 reserve,
                 stage: Stage::Open,
                 write: WriteInterest::None,
-                reply_charge: ids.charge(
-                    r.reply.representation == Representation::Bytes && r.reply.ceiling != 0,
-                )?,
+                reply_charge: ids
+                    .charge(reply.representation == Representation::Bytes && reply.ceiling != 0)?,
                 action: s.phase(key)?.action(),
             },
         )))
@@ -224,6 +233,7 @@ impl Core {
         key: u64,
         r: Outbound<'_>,
         slot: &mut LocalSlot,
+        deadline: Option<Instant>,
     ) -> Result<u64, Status> {
         if ServiceAddress::try_from(r.destination)
             .map_err(|_| Status::PROTOCOL)?
@@ -231,7 +241,7 @@ impl Core {
             .get()
             != self.node
         {
-            return self.peer_submit(key, r);
+            return self.peer_submit(key, r, deadline);
         }
         let raw = r.reply.representation == Representation::Bytes;
         let (from, target, paths) = self.select(
@@ -296,7 +306,7 @@ impl Core {
         let bytes = Payload::size(r.body, slot);
         let limit = self.b.payload_bytes.get();
         let mut ids = s.ids;
-        let pending = self.reserve_call(&s, key, (dst, target), r, &mut ids)?;
+        let pending = self.reserve_call(&s, key, (dst, target), r.reply, deadline, &mut ids)?;
         let mut permit = s.actor(dst)?.budget.reserve(bytes, limit)?;
         if dst != key {
             permit.sender = Some(Box::new(account.reserve(bytes, limit)?));
@@ -311,7 +321,6 @@ impl Core {
                 wire: r.wire,
                 entry: r.entry,
                 reply: r.reply,
-                timeout: r.timeout_ms,
                 payload: Payload::queued(r.body, slot, permit, charge),
             },
             slot,
@@ -354,17 +363,45 @@ impl Core {
             return Err(e);
         }
         let s = &mut *s;
-        let p = s.pending.get_mut(&token).ok_or(Status::NOT_FOUND)?;
+        let p = s.pending.get(&token).ok_or(Status::NOT_FOUND)?;
         if p.callee != key {
             return Err(Status::DENIED);
         }
         if !matches!(p.stage, Stage::Open) {
             return Err(Status::NOT_FOUND);
         }
-        if p.deadline <= Instant::now() {
+        let now = Instant::now();
+        if p.deadline <= now {
             s.finish_error(token, Status::TIMEOUT);
             return Err(Status::TIMEOUT);
         }
+        let child = p.guarded_child;
+        let success = matches!(r, Reply::Success(_));
+        if success
+            && let Some(k) = child
+            && !s.actor(k).is_ok_and(|a| {
+                matches!(*a.phase.borrow(), Phase::Running)
+                    && a.delivery.is_some_and(|g| {
+                        g.reply == token
+                            && g.owner == key
+                            && g.deadline > now
+                            && g.subscription.is_some_and(|id| {
+                                s.actors[&key].subs.get(&id).is_some_and(|sub| {
+                                    !sub.gone
+                                        && Some(sub.target) == a.address.map(ServiceAddress::bits)
+                                })
+                            })
+                    })
+            })
+        {
+            // 原 callee 仍活着；不能把未交付子或其订阅失效报成 callee 的路由终态。
+            s.finish_error(token, Status::PROTOCOL);
+            return Err(Status::PROTOCOL);
+        }
+        let p = s
+            .pending
+            .get_mut(&token)
+            .expect("同一临界区已核对原 pending");
         let result = match r {
             Reply::Error(e) => Err(e),
             Reply::Success(b) => {
@@ -382,7 +419,6 @@ impl Core {
             Caller::Actor { key: caller, .. } => {
                 p.complete(result, slot)?;
                 s.actor(caller)?.signal.notify_one();
-                Ok(())
             }
             Caller::Port {
                 key: port,
@@ -404,9 +440,18 @@ impl Core {
                     return Err(Status::BUSY);
                 }
                 s.pending.remove(&token);
-                Ok(())
             }
         }
+        if let Some(k) = child {
+            if success {
+                let a = s.actor_mut(k)?;
+                a.delivery = None;
+                a.deadline = None;
+            } else {
+                s.stop(k, Status::STOPPED)
+            }
+        }
+        Ok(())
     }
 }
 impl State {
@@ -435,7 +480,19 @@ impl State {
             }
         }
     }
+    pub(super) fn cancel_delivery(&mut self, token: u64) {
+        if let Some(child) = self.pending.get(&token).and_then(|p| p.guarded_child)
+            && self
+                .actors
+                .get(&child)
+                .and_then(|a| a.delivery)
+                .is_some_and(|g| g.reply == token)
+        {
+            self.stop(child, Status::STOPPED);
+        }
+    }
     pub(super) fn finish_error(&mut self, token: u64, e: Status) {
+        self.cancel_delivery(token);
         let Some(p) = self.pending.get_mut(&token) else {
             return;
         };
@@ -444,6 +501,12 @@ impl State {
         }
         match p.caller {
             Caller::Actor { key, .. } => {
+                // 链路或实例收尾可能先于 caller driver 的到期轮次；不能覆盖已耗尽的原期限。
+                let e = if p.deadline <= Instant::now() {
+                    Status::TIMEOUT
+                } else {
+                    e
+                };
                 p.stage = Stage::Ready(Err(e));
                 if let Some(a) = self.actors.get(&key) {
                     a.signal.notify_one();

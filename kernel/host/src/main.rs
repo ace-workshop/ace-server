@@ -4,8 +4,9 @@ use std::{
     env,
     error::Error,
     path::{Path, PathBuf},
+    process::ExitCode,
 };
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<ExitCode, Box<dyn Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     if let [mode, node, dir] = args.as_slice()
         && mode == "provision-new"
@@ -14,15 +15,41 @@ fn main() -> Result<(), Box<dyn Error>> {
             Path::new(dir),
             node.to_str().ok_or("节点号不是 UTF-8")?.parse()?,
         )?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
-    if let [mode, file, dir, ids] = args.as_slice()
+    if let [mode, file, dir, ids, rest @ ..] = args.as_slice()
         && mode == "run-manifest"
     {
+        let deployment =
+            match rest {
+                [] => None,
+                [flag, path, specs @ ..] if flag == "--startup-table" => {
+                    // SAFETY: 本地部署 CLI 的启动器独持写端，以 pass_fds 一次移交各独有读端；尚未打开文件或创建线程。
+                    Some(unsafe {
+                        ace_server_host::runtime::Deployment::from_launcher(Path::new(path), specs)
+                    }?)
+                }
+                _ => return Err(
+                    "无效部署交接；使用 --startup-table <本次私有目录中的新文件> [槽=继承读端 ...]"
+                        .into(),
+                ),
+            };
         let m = Manifest::read(Path::new(file))?;
         // SAFETY: 专用进程的主线程尚未创建其它线程，管理员明确选择遵守信号约束的受信库。
-        unsafe { ace_server_host::runtime::run_manifest(&m, Path::new(dir), Path::new(ids)) }?;
-        return Ok(());
+        let result = unsafe {
+            ace_server_host::runtime::run_manifest_deployed(
+                &m,
+                Path::new(dir),
+                Path::new(ids),
+                deployment,
+            )
+        };
+        // 已在原关闭期限内报告；Termination 不能再同步写 stderr。
+        return Ok(if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
     let (config, paths) = match args.as_slice() {
         [mode, file, dir] if mode == "inspect-manifest" => {
@@ -42,17 +69,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let registry = unsafe { Implementations::load_startup(&paths) }?;
     if let Some(c) = config {
         c.check(&registry)?;
-        println!("已检查节点 {} 的静态启动配置", c.node);
+        println!(
+            "已检查节点 {} 的静态启动配置 bootstrap={}",
+            c.node,
+            c.bootstrap_library()
+        );
     }
     for d in registry.descriptors() {
         println!(
-            "{}: frame={} roles={} methods={}",
+            "{}: abi={} frame={} methods={}",
             d.implementation,
+            d.abi_version,
             d.frame_rev,
-            d.roles.len(),
             d.methods.len()
         )
     }
     println!("库已装载；未启动实例或网络端口");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

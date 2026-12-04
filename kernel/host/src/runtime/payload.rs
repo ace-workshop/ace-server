@@ -137,6 +137,5 @@ pub(super) struct Envelope {
     pub wire: WireContract,
     pub entry: Entry,
     pub reply: ReplyBudget,
-    pub timeout: u64,
     pub payload: Payload,
 }

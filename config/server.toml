@@ -1,17 +1,9 @@
-# 回环演示：三个内置实现与一个无角色的样例业务。真实部署应另行配置端点及身份。
+# 回环演示：三个内置实现与一个独立样例业务。真实部署应另行配置端点及身份。
 revision = 1
 node = 1
 sequence_block = 256
-libraries = ["ace_service_cluster", "ace_service_gateway", "ace_service_watchdog", "ace_fixture_player"]
-actions = [
-  { kind = "create", alias = "members" }, { kind = "prepare", alias = "members" },
-  { kind = "start", alias = "members" },
-  { kind = "create", alias = "player" }, { kind = "prepare", alias = "player" },
-  { kind = "start", alias = "player" },
-  { kind = "create", alias = "sessions" }, { kind = "create", alias = "gate" },
-  { kind = "prepare", alias = "gate" }, { kind = "prepare", alias = "sessions" },
-  { kind = "start", alias = "sessions" }, { kind = "start", alias = "gate" },
-]
+libraries = ["ace_bootstrap", "ace_service_cluster", "ace_service_gateway", "ace_service_watchdog", "ace_fixture_player"]
+bootstrap = "ace_bootstrap"
 
 # 两组内按列出的别名顺序，中间收回业务、策略和动态实例。
 [shutdown]
@@ -31,40 +23,31 @@ task_slots = 64
 polls_per_turn = 32
 net_idle_ms = 1500
 
-[[instances]]
-implementation = "cluster"
+[cluster]
 alias = "members"
-role = "cluster"
 grants = { peer_control = true }
-config = '''
 seed = 1
 seed_endpoint = "127.0.0.1:44001"
 ports = [44001, 44001]
-'''
 
-[[instances]]
-implementation = "example.player"
+["example.player"]
 alias = "player"
-config = "echo"
+mode = "echo"
 
-[[instances]]
-implementation = "gateway"
+[gateway]
 alias = "gate"
-role = "gateway"
 grants = { player_entry = true }
-config = '''
 tcp = "127.0.0.1:0"
 kcp = "127.0.0.1:0"
 watchdog_alias = "sessions"
 online_aliases = ["player"]
-'''
 
-[[instances]]
-implementation = "watchdog"
+[watchdog]
 alias = "sessions"
-role = "watchdog"
-prepare_dependencies = ["gate"]
-config = '''
 gate_alias = "gate"
 default_target_alias = "player"
-'''
+
+# 仅由业务在需要时普通创建；引导不会自动启动此表。
+[created-player]
+implementation = "example.player"
+mode = "echo"

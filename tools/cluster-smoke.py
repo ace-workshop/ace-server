@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""在私有回环端点上运行正式 host；管理指令只触发 caller，结果来自独立节点的 SDK Actor。"""
+"""在私有回环上运行实际 host 和 SDK Actor；仅 C 的原槽停止使用本机 loader-check。"""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import signal
@@ -20,8 +21,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("release", type=Path)
 parser.add_argument("results", type=Path, nargs="?")
 parser.add_argument("--roles", choices=("cluster-only", "export", "fixed"), default="cluster-only")
+parser.add_argument("--loader-check", type=Path, help="本次构建的固定 members 停止夹具；默认 release/examples/loader-check")
 args = parser.parse_args()
 RELEASE = args.release.resolve()
+LOADER_CHECK = (args.loader_check or RELEASE / "examples/loader-check").resolve(strict=True)
 WORK = Path(tempfile.mkdtemp(prefix="cluster.", dir=args.results or RELEASE)).resolve()
 HOST = str(RELEASE / "ace-server-host")
 EXT = "dylib" if sys.platform == "darwin" else "so"
@@ -29,17 +32,21 @@ MAX = (1 << 48) - 1
 HELLO = struct.pack("<IHHI", 1, 0, 16, 1)
 WORD = hashlib.sha256(b"test.runtime.Word/1:u64le").digest()
 NODES = []
+CLUSTER_LIB = {"export": "export_cluster", "fixed": "fixed_cluster"}.get(args.roles, "ace_service_cluster")
+CLUSTER_IMPL = "example.export-cluster" if args.roles == "export" else "cluster"
+
+
+def libraries():
+    names = ["ace_fixture_bootstrap", CLUSTER_LIB, "runtime_caller", "runtime_echo"]
+    if args.roles != "cluster-only":
+        prefix = "fixed_" if args.roles == "fixed" else "ace_service_"
+        names.extend([prefix + "gateway", prefix + "watchdog"])
+    return names
 
 
 def setup():
     (WORK / "lib").mkdir()
-    cluster_lib = {"export": "export_cluster", "fixed": "fixed_cluster"}.get(args.roles, "ace_service_cluster")
-    cluster_impl = "example.export-cluster" if args.roles == "export" else "cluster"
-    libraries = [cluster_lib, "runtime_caller", "runtime_echo"]
-    if args.roles != "cluster-only":
-        prefix = "fixed_" if args.roles == "fixed" else "ace_service_"
-        libraries.extend([prefix + "gateway", prefix + "watchdog"])
-    for name in libraries:
+    for name in libraries():
         f = "lib" + name + "." + EXT
         (WORK / "lib" / f).symlink_to((RELEASE / "examples" if name.startswith("runtime_") else RELEASE) / f)
     # 同时取得互异的空闲端口，不扫描局域网，不连接运行中的其它服务。
@@ -53,20 +60,16 @@ def setup():
         d = WORK / str(n)
         d.mkdir()
         subprocess.run([HOST, "provision-new", str(n), d / "identity"], check=True, timeout=5)
-        actions = [f'{{kind="{kind}",alias="{alias}"}}' for kind in ("create", "prepare", "start") for alias in ("members", "echo", "caller")]
         player_roles = ""
         if args.roles != "cluster-only":
-            # 同节点实际创建、校验并启动未替换的两个角色；应用数据仍只走 peer TCP。
-            actions.extend(f'{{kind="{kind}",alias="{alias}"}}' for kind, alias in (
-                ("create", "sessions"), ("create", "gate"), ("prepare", "gate"), ("prepare", "sessions"), ("start", "sessions"), ("start", "gate")))
             base = Path("config/server.toml").read_text()
-            player_roles = base[base.index('[[instances]]\nimplementation = "gateway"'):]
-            player_roles = player_roles.replace('"player"', '"echo"')
+            gate = base[base.index("[gateway]"):base.index("[created-player]")]
+            player_roles = gate.replace('"player"', '"echo"')
         (d / "node.toml").write_text(f"""revision=1
 node={n}
 sequence_block=16
-libraries={json.dumps(libraries)}
-actions=[{','.join(actions)}]
+libraries={json.dumps(libraries())}
+bootstrap="ace_fixture_bootstrap"
 [peers]
 advertised="127.0.0.1:{port}"
 allow=[{{ip="127.0.0.1",nodes=[1,4],ports=[{min(ports)},{max(ports)}]}}]
@@ -80,13 +83,9 @@ polls_per_turn=8
 control_slots=16
 timeout_ms=4000
 net_frame_bytes=32768
-[[instances]]
-implementation="{cluster_impl}"
-alias="members"
-role="cluster"
+[members]
+implementation="{CLUSTER_IMPL}"
 grants={{peer_control=true}}
-prepare_dependencies=["echo"]
-config='''
 seed=1
 seed_endpoint="127.0.0.1:{ports[0]}"
 ports=[{min(ports)},{max(ports)}]
@@ -96,17 +95,13 @@ lease_ms=1200
 retry_max_ms=400
 notify_fanout=1
 leave_with="echo"
-'''
-[[instances]]
+[echo]
 implementation="test.echo"
-alias="echo"
-config="peer-echo"
-[[instances]]
+mode="peer-echo"
+[caller]
 implementation="test.caller"
-alias="caller"
-config="peer-probe"
+mode="peer-probe"
 grants={{player_entry={str(n == 2).lower()}}}
-manage=["test.echo","{cluster_impl}"]
 {player_roles}
 """)
 
@@ -114,7 +109,7 @@ manage=["test.echo","{cluster_impl}"]
 
 
 class Node:
-    def __init__(self, n):
+    def __init__(self, n, command=None, pass_fds=()):
         self.n = n
         self.log = []
         self.gate = threading.Condition()
@@ -123,9 +118,9 @@ class Node:
         self.paused = False
         d = WORK / str(n)
         self.path = d / f"run-{sum(p.n == n for p in NODES) + 1}.log"
-        command = [HOST, "run-manifest", d / "node.toml", WORK / "lib", d / "identity"]
+        command = command or [HOST, "run-manifest", d / "node.toml", WORK / "lib", d / "identity"]
         self.codec = FixedCodecTrace(self.path) if args.roles == "fixed" else None
-        self.p = subprocess.Popen(command, env=self.codec.env() if self.codec else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.p = subprocess.Popen(command, pass_fds=pass_fds, env=self.codec.env() if self.codec else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         NODES.append(self)
         self.reader = threading.Thread(target=self.collect)
         self.reader.start()
@@ -235,6 +230,138 @@ def call(src, dst, *, check_sample=False):
     return address
 
 
+def resolve_spends_deadline(src, dst, target):
+    members = src.command(dst.n, 7)
+    _, caller = src.wait(r"actor\[(\d+)\] probe-listen ")
+    before = len(dst.log)
+    # 只暂停本次拥有的实际对端。源已提交 Resolve 后，由其原 driver timer 唤醒恢复屏障。
+    dst.paused = True
+    dst.p.send_signal(signal.SIGSTOP)
+    try:
+        pid, stopped = os.waitpid(dst.p.pid, os.WUNTRACED)
+        assert pid == dst.p.pid and os.WIFSTOPPED(stopped)
+        request = src.submit((dst.n << 48) | (MAX - 13))
+        _, held = src.wait(rf"resolve-held node={dst.n} budget=(\d+) held_ms=(\d+)$", request[1])
+    finally:
+        dst.p.send_signal(signal.SIGCONT)
+        dst.paused = False
+    src.result(request, 42)
+    _, lookup = dst.wait(rf"export-resolve source={members} node={dst.n} remaining_ms=(\d+)$", before)
+    _, call = dst.wait(rf"peer-input source={caller[1]} target={target} method=101 service=true remaining_ms=(\d+)$", before)
+    budget, held_ms = int(held[1]), int(held[2])
+    assert 0 < int(lookup[1]) <= budget and 0 < int(call[1]) <= budget - held_ms
+    lines = dst.log[before:]
+    assert sum(f"export-resolve source={members} " in line for line in lines) == 1
+    assert sum(f"peer-input source={caller[1]} target={target} method=101 " in line for line in lines) == 1
+    print(f"one peer Resolve remaining_ms={lookup[1]}, held>={held_ms}, one exact Service call remaining_ms={call[1]} budget={budget} target={target}", flush=True)
+
+
+def fixed_pair():
+    """S3 I 固定双机：只有高号节点拨 seed，seed 不反拨即在原连接准入并双向 RPC。"""
+    sockets = [socket.socket() for _ in range(2)]
+    for s in sockets:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in sockets]
+    for s in sockets:
+        s.close()
+    for n, port in ((5, ports[0]), (6, ports[1])):
+        d = WORK / str(n)
+        d.mkdir()
+        subprocess.run([HOST, "provision-new", str(n), d / "identity"], check=True, timeout=5)
+        inbound = "\ninbound_only=true" if n == 5 else ""
+        # Host 入站只核 IP/节点；A 保留自身 advertised 的许可，但不能拨 B 的监听口。
+        allow_low, allow_high = (port, port) if n == 5 else (min(ports), max(ports))
+        (d / "node.toml").write_text(f"""revision=1
+node={n}
+sequence_block=16
+libraries={json.dumps(["ace_fixture_bootstrap", CLUSTER_LIB, "runtime_caller", "runtime_echo"])}
+bootstrap="ace_fixture_bootstrap"
+[peers]
+advertised="127.0.0.1:{port}"
+allow=[{{ip="127.0.0.1",nodes=[5,6],ports=[{allow_low},{allow_high}]}}]
+[budgets]
+workers=3
+instances=8
+mailbox_entries=32
+payload_bytes=131072
+task_slots=16
+polls_per_turn=8
+control_slots=16
+timeout_ms=4000
+net_frame_bytes=32768
+[members]
+implementation="{CLUSTER_IMPL}"
+grants={{peer_control=true}}
+seed=5
+seed_endpoint="127.0.0.1:{ports[0]}"
+ports=[{min(ports)},{max(ports)}]
+max_members=2
+heartbeat_ms=100
+lease_ms=1200
+retry_max_ms=400
+notify_fanout=1{inbound}
+[echo]
+implementation="test.echo"
+mode="peer-echo"
+[caller]
+implementation="test.caller"
+mode="peer-probe"
+""")
+    a = Node(5).published()
+    b = Node(6).published()
+    peers = ((a, b), (b, a))
+
+    def round_trip(first, second, starts=(0, 0), previous=None):
+        selected = []
+        for (node, other), start in zip(peers, starts):
+            i, election = node.wait(
+                rf"peer-selected node={other.n} boot=(?P<boot>\d+) dialer-low=false "
+                r"attempt=(?P<attempt>\d+) link=(?P<link>\d+) replaced=0$", start
+            )
+            node.wait(rf"peer-ready node={other.n} link={election['link']} boot={election['boot']}$", i + 1)
+            selected.append((i, election))
+        # attempt 来自 B 的 Hello；boot 是远端的，link 是各自宿主的本地代次。
+        attempt = selected[0][1]["attempt"]
+        assert attempt == selected[1][1]["attempt"], (a.path, b.path, selected)
+        if previous is not None:
+            for (node, _), (_, old), (_, election) in zip(peers, previous, selected):
+                assert (election["boot"] == old["boot"] and election["attempt"] != old["attempt"]
+                        and election["link"] != old["link"]), (node.path, old[0], election[0])
+        call(first, second)
+        call(second, first)
+        for (node, other), (i, election) in zip(peers, selected):
+            changed = (rf"peer-selected node={other.n} |member-removed node={other.n} "
+                       rf"|peer-closed node={other.n} link={election['link']}$")
+            for line in node.log[i + 1:]:
+                assert not re.search(changed, line), (node.path, election[0], line)
+        phase = "initial" if previous is None else "reconnect"
+        ends = "; ".join(f"node={node.n} remote-boot={election['boot']} local-link={election['link']}"
+                         for (node, _), (_, election) in zip(peers, selected))
+        print(f"fixed pair {phase}: node={b.n} dial attempt={attempt}; {ends}; same-link bidirectional RPC", flush=True)
+        return selected
+
+    a.wait(r"directory epoch=\d+ version=2 count=2$")
+    initial = round_trip(a, b)
+    before = len(a.log)
+    b.paused = True
+    b.p.send_signal(signal.SIGSTOP)
+    a.wait("member-removed node=6 reason=heartbeat-expired", before)
+    starts = [len(p.log) for p in (a, b)]
+    b.p.send_signal(signal.SIGCONT)
+    b.paused = False
+    # 断线清理后仍由发起端按 seed 端点有界重连；seed 不主动拨号。
+    rejoined = round_trip(b, a, starts, initial)
+    a.stop()
+    b.stop()
+    # 异步日志须完整读至 EOF；排除调用后才读到的额外改选或被丢弃的记录。
+    for (node, other), (old, _), (new, _) in zip(peers, initial, rejoined):
+        assert node.eof, node.path
+        for line in node.log:
+            assert "peer-confirm" not in line and "dialer-low=true" not in line and not line.startswith("log drained "), (node.path, line)
+        elections = [i for i, line in enumerate(node.log) if f"peer-selected node={other.n} " in line]
+        assert elections == [old, new], (node.path, elections, old, new)
+
+
 def run(ports):
     # 全新目录、从未加入的 NodeId；不仅是有历史记录的节点断线重试。
     Node(4).startup_timeout()
@@ -256,10 +383,14 @@ def run(ports):
         b.command(1, 12, "Status(Status(8))")
         a.wait(r"export-hidden source=\d+ node=1", start)
         assert b.command(2, 12) >> 48 == 2  # 本机仍可解析 caller。
+        resolve_spends_deadline(b, a, old_a)
     else:
         assert b.command(1, 12) >> 48 == 1  # 默认目录没有该导出限制。
-    b.command(1, 2)
-    a.wait("oneway")
+    before = len(a.log)
+    _, caller = b.wait(r"actor\[(\d+)\] probe-listen ")
+    assert b.command(1, 2) == old_a
+    a.wait(rf"peer-send source={caller[1]} target={old_a} method=104 service=true$", before)
+    a.wait("oneway", before)
     b.command(1, 6, 9)  # 普通 Actor 不可取得 peer_control
     c = Node(3).published()
     a.ready(3, canonical=True)
@@ -328,7 +459,8 @@ def run(ports):
     c.stop(crash=True)
     b.result(request, "Status(Status(11))")
     starts = [len(p.log) for p in (a, b)]
-    c = Node(3).published()
+    # 只给最后这一代 C 原本机管理方的精确停止入口；其余启动仍用正式 CLI。
+    c = Node(3, [LOADER_CHECK, "stop-members", WORK / "3/node.toml", WORK / "lib", WORK / "3/identity"]).published()
     ready, new_boot = a.ready(3, starts[0], True)
     expired, _ = a.wait("member-removed node=3 reason=heartbeat-expired", gone)
     chosen, _ = a.wait(rf"peer-selected node=3 boot={new_boot} ", gone)
@@ -381,15 +513,29 @@ def run(ports):
     failed.startup_timeout()
     assert not any("peer-selected node=4 " in line or "directory epoch=" in line for line in a.log[before:])
     a.command(1, 7, "Status(Status(8))")  # Faulted 控制器已 destroy；宿主仍能驱动其它 Actor。
-    call(b, c)
-    before = len(b.log)
-    c.command(3, 7, 0)
-    b.wait("peer-closed node=3", before)
-    b.command(3, 1, "Status(Status(11))")
+    old_c = call(b, c)
+    members = c.command(3, 7)
+    _, caller = c.wait(r"^actor\[(\d+)\] probe-listen ")
+    assert isinstance(members, int) and members >> 48 == c.n and members not in (old_c, int(caller[1]))
+    pid, c_before, b_before = c.p.pid, len(c.log), len(b.log)
+    c.p.stdin.write("S")
+    c.p.stdin.flush()
+    c.wait(rf"^fixture members Gone address={members} actors=\d+->\d+$", c_before)
+    _, closed = b.wait(r"peer-closed node=3 link=(\d+)$", b_before)
+    assert any(line.endswith(f"peer-ready node=3 link={closed[1]} boot={new_boot}") for line in b.log[:b_before])
+    b.result(b.submit(old_c), "Status(Status(11))")
+    c.command(3, 7, "Status(Status(8))")
+    c.command(3, 8, 11)
+    c.wait(rf"^actor\[{caller[1]}\] probe-local boot={new_boot} echo={old_c} result=11$", c_before)
+    assert c.p.pid == pid and c.p.poll() is None
+    assert not any("shutdown entry=closed" in line for line in c.log)
+    print(f"live members stop: C pid={pid} boot={new_boot} members={members} Gone; B link={closed[1]} closed and exact {old_c} Unreachable; C caller={caller[1]} got 11 from echo={old_c}", flush=True)
     c.stop()
+    c.wait("shutdown runtime=closed pending=0 actors=0 forced=false listeners=0", c_before)
     b.stop()
     a.stop()
     print("durability failure did not publish; Faulted and normal controller stops revoked routes; all owned hosts reaped", flush=True)
+    fixed_pair()
 
 
 print(f"cluster smoke root={WORK}", flush=True)

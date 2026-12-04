@@ -341,7 +341,8 @@ pub(super) async fn listen(
             ) {
                 continue;
             }
-            eprintln!("KCP listener {} I/O: {}", h.id, error.kind());
+            c.log
+                .diagnostic(format_args!("KCP listener {} I/O: {}", h.id, error.kind()));
             break;
         }
     }

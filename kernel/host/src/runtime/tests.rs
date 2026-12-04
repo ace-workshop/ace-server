@@ -1,4 +1,6 @@
 use super::*;
+mod startup_input;
+mod streams;
 use std::{
     collections::HashSet,
     future::{Future, poll_fn},
@@ -15,6 +17,7 @@ struct Trace {
     events: Vec<(u64, String, ThreadId)>,
     released: HashSet<String>,
     wait_gap: Option<u64>,
+    alias_select: Option<(u64, u64, u32)>,
 }
 static PROBE: OnceLock<(Mutex<Trace>, Condvar)> = OnceLock::new();
 pub(super) fn start_trace() {
@@ -24,6 +27,7 @@ pub(super) fn start_trace() {
                 events: vec![],
                 released: HashSet::from(["cancel".into()]), // 仅在核对原库析构顺序时暂停 Cancel。
                 wait_gap: None,
+                alias_select: None,
             }),
             Condvar::new(),
         ))
@@ -45,6 +49,17 @@ pub(super) fn listener_endpoint(key: u64, label: &str, t: Transport) -> std::net
 }
 pub(super) fn enabled() -> bool {
     PROBE.get().is_some()
+}
+pub(super) fn selected(key: u64, address: u64, method: u32) {
+    let Some((events, _)) = PROBE.get() else {
+        return;
+    };
+    let mut current = lock(events);
+    if current.alias_select == Some((key, address, method)) {
+        current.alias_select = None;
+        drop(current);
+        trace(key, "alias-after-select");
+    }
 }
 pub(super) fn trace(key: u64, label: &str) {
     let Some((m, cv)) = PROBE.get() else { return };
@@ -68,6 +83,10 @@ pub(super) fn trace(key: u64, label: &str) {
             | "busy-gone"
             | "accept-busy"
             | "accept-ok"
+            | "deadline-peer-write"
+            | "deadline-accepted-held"
+            | "deadline-guard-held"
+            | "alias-after-select"
             | "cancel"
     ) {
         let (_guard, timed) = cv
@@ -82,6 +101,14 @@ pub(super) fn count(k: u64, label: &str) -> usize {
         .iter()
         .filter(|(key, l, _)| (*key == k || k == 0) && l == label)
         .count()
+}
+pub(super) fn logged(key: u64, prefix: &str) -> Vec<String> {
+    lock(&PROBE.get().unwrap().0)
+        .events
+        .iter()
+        .filter(|(k, ..)| *k == key)
+        .filter_map(|(_, l, _)| l.strip_prefix(prefix).map(str::to_owned))
+        .collect()
 }
 pub(super) fn net_events(key: u64, c: Connection) -> Vec<String> {
     let prefix = format!("net[{}] ", c.handle.generation);
@@ -331,10 +358,16 @@ fn runtime_real_plugins() {
     let dir = PathBuf::from(std::env::var_os("ACE_RUNTIME_LIBS").expect("需要两个已构建的实库"));
     let temp = tempfile::tempdir().unwrap();
     let sub = std::env::var_os("ACE_RUNTIME_ABORT").is_some();
-    let m = manifest(
-        &temp.path().join("manifest.toml"),
-        if sub { "panic-cancel" } else { "timer-init" },
-    );
+    let path = temp.path().join("manifest.toml");
+    let m = manifest(&path, if sub { "panic-cancel" } else { "timer-init" });
+    if !sub {
+        println!(
+            "runtime Actor model: pid={} exe={:?} libs={dir:?}\nruntime-model-manifest begin\n{}runtime-model-manifest end",
+            std::process::id(),
+            std::env::current_exe().unwrap(),
+            std::fs::read_to_string(&path).unwrap()
+        );
+    }
     let ids = temp.path().join("identity");
     crate::identity::provision_new(&ids, m.node).unwrap();
     // SAFETY: 只装载 smoke 在测试目录构建的受信 fixture。
@@ -371,7 +404,16 @@ fn runtime_real_plugins() {
         panic!("再次 panic 未 fail-stop")
     }
     let ask = |to, n| call(&port, to, wire, n).unwrap();
-    assert_eq!(ask(echo, 29), u64::from(Status::DENIED.0));
+    let mut log_text = "界".repeat(1365) + "x";
+    for expected in [Status::OK, Status::TOO_SMALL] {
+        assert_eq!(
+            invoke(e, HostOp::Log(0, log_text.as_str().into()), &mut RNone).status,
+            expected
+        );
+        log_text.push('x');
+    }
+    // caller 的启动对端是 echo，不是旧白名单下碰巧被拒绝的自停。
+    assert_eq!(ask(caller, 29), u64::from(Status::DENIED.0));
     assert_eq!(
         invoke(h, HostOp::ServiceStop(caller.bits()), &mut RNone).status,
         Status::DENIED
@@ -467,17 +509,21 @@ fn runtime_real_plugins() {
     // 实际持有 LocalOwned 或 Bytes 的接收任务仍 Pending，不能随发送者 destroy 归还额度。
     for command in [33, 38] {
         let source = ServiceAddress::try_from(ask(caller, 32)).unwrap();
-        let saved = {
+        let (source_key, saved) = {
             let s = lock(&c.state);
-            s.actors[&s.key(source.bits()).unwrap()].budget.clone()
+            let key = s.key(source.bits()).unwrap();
+            (key, s.actors[&key].budget.clone())
         };
         let prior = ask(caller, 16);
         let base = count(e, "holding-input");
         send(&port, source, wire, command).unwrap();
-        until("入站任务已持有值", || {
-            count(e, "holding-input") > base
+        until("真实下跳已提交，接收任务仍持有值", || {
+            count(e, "holding-input") > base && count(source_key, "awaiting-rpc") != 0
         });
+        assert_eq!(count(source_key, "awaiting-rpc"), 1);
         node.stop(source).unwrap();
+        assert_eq!(count(source_key, "awaiting-rpc-dropped"), 1);
+        assert_eq!(count(source_key, "awaiting-rpc-resumed"), 0);
         assert_eq!(read(port.recv(WAIT).unwrap()), Err(Status::STOPPED));
         assert!(saved.used() > 0);
         if command == 33 {
@@ -488,6 +534,9 @@ fn runtime_real_plugins() {
         until("接收者释放源账户", || saved.used() == 0);
         assert_eq!(ask(caller, 16), prior + u64::from(command == 33));
     }
+    println!(
+        "已接纳的 LocalOwned／Bytes 下跳都在 await 时停原 caller：各 drop 一次、零恢复，接收者仍持有额度"
+    );
     // 接收库真的拒绝控制，而不是宿主延迟回调；负载、token、业务调用始终是原来那一份。
     for (command, busy) in [(1, "busy-local"), (3, "busy-bytes")] {
         assert_eq!(ask(caller, 42), 42);
@@ -965,42 +1014,13 @@ fn runtime_real_plugins() {
     assert_eq!(ids.into_iter().collect::<HashSet<_>>().len(), 4);
     drop(t);
     // 管理方为预留/初始化/未认领的实例同样收费；超时释放子实例但保留创建结果。
-    let timeout = invoke(
-        a,
-        HostOp::ServiceCreate(
-            "test.echo".into(),
-            b"never-ready".as_slice().into(),
-            RSome("not-ready".into()),
-        ),
-        &mut RNone,
-    );
+    let timeout = invoke(a, HostOp::ServiceCreate("not-ready".into()), &mut RNone);
     assert_eq!(timeout.status, Status::OK);
-    let first = invoke(
-        a,
-        HostOp::ServiceCreate(
-            "test.echo".into(),
-            [].as_slice().into(),
-            RSome("quota-a".into()),
-        ),
-        &mut RNone,
-    );
-    let second = invoke(
-        a,
-        HostOp::ServiceCreate(
-            "test.echo".into(),
-            [].as_slice().into(),
-            RSome("quota-b".into()),
-        ),
-        &mut RNone,
-    );
+    let first = invoke(a, HostOp::ServiceCreate("quota-a".into()), &mut RNone);
+    let second = invoke(a, HostOp::ServiceCreate("quota-b".into()), &mut RNone);
     assert_eq!((first.status, second.status), (Status::OK, Status::OK));
     assert_eq!(
-        invoke(
-            a,
-            HostOp::ServiceCreate("test.echo".into(), [].as_slice().into(), RNone),
-            &mut RNone
-        )
-        .status,
+        invoke(a, HostOp::ServiceCreate("test.echo".into()), &mut RNone).status,
         Status::BUSY
     );
     for t in [first, second] {
@@ -1032,10 +1052,16 @@ fn runtime_real_plugins() {
         let s = lock(&c.state);
         s.pending.len() == 2 && s.actors[&e].queued == 0
     });
+    let polls = count(e, "word-poll");
     let full = send(&port, echo, wire, 19).unwrap();
     let r = port.recv(WAIT).unwrap();
     assert_eq!(r.session, full);
     assert_eq!(read(r), Err(Status::BUSY));
+    assert_eq!(
+        count(e, "word-poll"),
+        polls,
+        "满任务槽不可启动第三个 handler"
+    );
     assert_eq!(mark(c, a, echo, mark_wire, 100), Status::OK);
     until("full send 保留队首", || {
         let s = lock(&c.state);
@@ -1075,15 +1101,7 @@ fn runtime_real_plugins() {
     until("作废销毁", || {
         !lock(&c.state).aliases.contains_key("unclaimed")
     });
-    let t = invoke(
-        a,
-        HostOp::ServiceCreate(
-            "test.echo".into(),
-            [].as_slice().into(),
-            RSome("race".into()),
-        ),
-        &mut RNone,
-    );
+    let t = invoke(a, HostOp::ServiceCreate("race".into()), &mut RNone);
     assert_eq!(t.status, Status::OK);
     until("竞争前确已待交付", || {
         lock(&c.state)
@@ -1138,13 +1156,56 @@ fn runtime_real_plugins() {
     assert_eq!(node.resolve("child"), Some(child));
     assert_ne!(child, migrant);
     assert_eq!(
-        invoke(
-            e,
-            HostOp::ServiceCreate("test.echo".into(), [].as_slice().into(), RNone),
-            &mut RNone
-        )
-        .status,
-        Status::DENIED
+        invoke(e, HostOp::ServiceCreate("unloaded".into()), &mut RNone).status,
+        Status::NOT_FOUND
+    );
+    // 普通无白名单创建，未配置名直接取同名实现及 alias；不另计原槽。
+    let spawn_default = || {
+        let t = invoke(e, HostOp::ServiceCreate("test.echo".into()), &mut RNone);
+        assert_eq!(t.status, Status::OK);
+        until("普通创建待认领", || {
+            lock(&c.state)
+                .tickets
+                .get(&t.value)
+                .is_some_and(|t| t.result == Some(Status::OK))
+        });
+        assert_eq!(node.resolve("test.echo"), None);
+        let claimed = invoke(e, HostOp::CreateClaim(t.value), &mut RNone);
+        assert_eq!(claimed.status, Status::OK);
+        let claimed = ServiceAddress::try_from(claimed.value).unwrap();
+        assert_eq!(node.resolve("test.echo"), Some(claimed));
+        claimed
+    };
+    let claimed = spawn_default();
+    let before = count(a, "resolve echo");
+    let oneway = count(e, "oneway");
+    assert_eq!(
+        (ask(caller, 67), ask(caller, 68), ask(caller, 70)),
+        (42, 68, 70)
+    );
+    until("同机别名 typed send 实收", || {
+        count(e, "oneway") == oneway + 1
+    });
+    assert_eq!(count(a, "resolve echo") - before, 2);
+    assert_eq!(count(a, "resolve missing"), 2);
+    lock(&PROBE.get().unwrap().0).alias_select = Some((a, claimed.bits(), 103));
+    let request = send(&port, caller, wire, 69).unwrap();
+    until("真实 SDK 已 Select 旧址但尚未提交", || {
+        count(a, "alias-after-select") == 1
+    });
+    node.stop(claimed).unwrap();
+    let next = spawn_default();
+    assert_ne!(next, claimed);
+    release("alias-after-select");
+    read_replies(&port, [(request, Ok(69))]);
+    assert_eq!(count(a, "resolve test.echo"), 1);
+    assert_eq!(
+        count(lock(&c.state).key(next.bits()).unwrap(), "sample-poll"),
+        0
+    );
+    node.stop(next).unwrap();
+    println!(
+        "alias: same local typed call/send, missing fails, one Resolve + Select old {claimed:?}, new {next:?} zero deliveries"
     );
     assert_eq!(
         invoke(a, HostOp::PeerListen("a".into()), &mut RNone).status,
@@ -1280,10 +1341,12 @@ fn first_cleanup_fault_retires_instance() {
     let dir = PathBuf::from(std::env::var_os("ACE_RUNTIME_LIBS").unwrap());
     let temp = tempfile::tempdir().unwrap();
     let mut m = manifest(&temp.path().join("manifest.toml"), "timer-init");
-    for i in &mut m.instances {
-        if i.alias != "echo" {
-            i.config = "fault-cleanup".into();
-        }
+    for name in ["caller", "handoff"] {
+        m.services
+            .get_mut(name)
+            .unwrap()
+            .private
+            .insert("mode".into(), "fault-cleanup".into());
     }
     let ids = temp.path().join("identity");
     crate::identity::provision_new(&ids, m.node).unwrap();
@@ -1425,13 +1488,7 @@ fn shutdown_rejects_ready_ticket_and_new_entry() {
     let a = lock(&core.state).key(caller.bits()).unwrap();
     let e = lock(&core.state).key(echo.bits()).unwrap();
     let port = node.reply_port(2, 4, 32).unwrap();
-    let create = || {
-        invoke(
-            a,
-            HostOp::ServiceCreate("test.echo".into(), [].as_slice().into(), RNone),
-            &mut RNone,
-        )
-    };
+    let create = || invoke(a, HostOp::ServiceCreate("test.echo".into()), &mut RNone);
     let ticket = create();
     assert_eq!(ticket.status, Status::OK);
     until("初始化结果已送达但尚未认领", || {
@@ -1465,3 +1522,264 @@ fn shutdown_rejects_ready_ticket_and_new_entry() {
         "ready ticket 未认领时关闭：仍 Running 的管理者 create/claim/入站均 Stopped，最后无孤儿或 pending"
     );
 }
+
+#[test]
+#[ignore = "tools/smoke-abi.sh 先构建本机普通收发实库"]
+fn deployment_pin_survives_alias_reuse_without_grant() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::File,
+        io::Write,
+        os::fd::{AsRawFd, OwnedFd},
+    };
+    start_trace();
+    let libs = PathBuf::from(std::env::var_os("ACE_RUNTIME_LIBS").unwrap());
+    let temp = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let mut m = manifest(&temp.path().join("node.toml"), "case-source");
+    for (name, alias) in [
+        ("echo", "case-source"),
+        ("caller", "case-owner"),
+        ("handoff", "case-sink"),
+    ] {
+        let e = m.services.get_mut(name).unwrap();
+        e.alias = Some(alias.into());
+        e.private.insert("mode".into(), alias.into());
+    }
+    let ids = temp.path().join("identity");
+    crate::identity::provision_new(&ids, m.node).unwrap();
+    // SAFETY: smoke 传入本次构建的两份受信本地夹具。
+    let registry = unsafe { Implementations::load_startup(&m.library_paths(&libs)) }.unwrap();
+    startup_input::check_direct_create(&registry);
+    let wire = registry.descriptors().next().unwrap().methods[0].wire;
+    let (mut node, (read, mut write)) = (
+        Node::new(&m, registry, &ids, Shutdown::new(&m).unwrap()).unwrap(),
+        std::io::pipe().unwrap(),
+    );
+    assert_eq!(
+        // SAFETY: 只为自己刚建立且尚未共享的读端设置非阻塞。
+        unsafe { nix::libc::fcntl(read.as_raw_fd(), nix::libc::F_SETFL, nix::libc::O_NONBLOCK) },
+        0
+    );
+    let path = temp.path().join("startup");
+    let deploy = Deployment::new(
+        &path,
+        BTreeMap::from([("case-sink".into(), File::from(OwnedFd::from(read)))]),
+    )
+    .unwrap();
+    let (deploy, table) = node.start_manifest(&m, Some(deploy)).unwrap().unwrap();
+    node.started = true;
+    let slot = |name| {
+        table
+            .slots
+            .iter()
+            .find(|s| s.alias == name)
+            .unwrap()
+            .address
+    };
+    let (p, sink, owner) = (slot("case-source"), slot("case-sink"), slot("case-owner"));
+    let boot = table.boot;
+    deploy.publish(table).unwrap();
+    assert!(Deployment::new(&path, BTreeMap::new()).is_err());
+    let input = format!("case-pin/1 17 {boot} {} {}\n", sink.bits(), p.bits());
+    write.write_all(input.as_bytes()).unwrap();
+    drop(write);
+    let sink_key = lock(&node.core.state).key(sink.bits()).unwrap();
+    let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
+    until("一次安装", || {
+        count(
+            sink_key,
+            &format!("case-installed generation=17 digest={digest}"),
+        ) == 1
+    });
+    let source_key = lock(&node.core.state).key(p.bits()).unwrap();
+    assert_eq!(count(source_key, "create"), 1);
+    node.stop(p).unwrap();
+    assert_eq!(node.resolve("case-source"), None);
+    let port = node.reply_port(2, 2, 1024).unwrap();
+    // 只有本机生命周期测试拥有者使用原 create/claim；测试收发方不暴露管理方法。
+    let owner_key = lock(&node.core.state).key(owner.bits()).unwrap();
+    let ticket = invoke(owner_key, HostOp::ServiceCreate("echo".into()), &mut RNone);
+    assert_eq!(ticket.status, Status::OK);
+    until("新普通实例可认领", || {
+        lock(&node.core.state)
+            .tickets
+            .get(&ticket.value)
+            .is_some_and(|t| t.reported && t.result == Some(Status::OK))
+    });
+    let claim = invoke(owner_key, HostOp::CreateClaim(ticket.value), &mut RNone);
+    assert_eq!(claim.status, Status::OK);
+    let claimed = claim.value;
+    let n = node.resolve("case-source").unwrap();
+    assert_eq!(n.bits(), claimed);
+    assert_ne!(n, p);
+    let dynamic_key = lock(&node.core.state).key(n.bits()).unwrap();
+    assert_eq!(count(dynamic_key, "create"), 1);
+    for label in [
+        "startup-input-entered",
+        "startup-input-copied",
+        &format!("case-installed generation=17 digest={digest}"),
+    ] {
+        assert_eq!((count(0, label), count(sink_key, label)), (1, 1));
+        for ordinary in [source_key, dynamic_key, u64::MAX] {
+            assert_eq!(count(ordinary, label), 0);
+        }
+    }
+    println!(
+        "same echo library: direct safe/ordinary manifest/ordinary child = 0 special entries, copies and installs; selected slot = 1/1/1"
+    );
+    assert_eq!(call(&port, sink, wire, 0), Ok(0));
+    let before = node.usage().0;
+    assert_eq!(call(&port, n, wire, 1), Err(Status::PROTOCOL));
+    let evidence = format!(
+        "case-source-denied pinned={} actual={} boot={boot} service=true entries=0 decisions=0",
+        p.bits(),
+        n.bits()
+    );
+    assert_eq!(count(sink_key, &evidence), 1);
+    assert_eq!(call(&port, sink, wire, 0), Ok(0));
+    assert_eq!(node.usage().0, before);
+    assert!(lock(&node.core.state).tickets.is_empty());
+    println!("{evidence}; actual = Node::resolve(case-source); no new child; install={digest}");
+}
+
+#[test]
+#[ignore = "tools/smoke-abi.sh 的两个受信实库；使用本地回执，不用部署或网络能力"]
+fn guarded_claim_belongs_to_original_reply_until_accepted() {
+    start_trace();
+    let dir = PathBuf::from(std::env::var_os("ACE_RUNTIME_LIBS").unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let mut m = manifest(&temp.path().join("node.toml"), "plain");
+    for name in ["caller", "handoff"] {
+        let e = m.services.get_mut(name).unwrap();
+        e.guard_create_reply = true;
+        e.private.insert("mode".into(), "guarded-owner".into());
+    }
+    let ids = temp.path().join("identity");
+    crate::identity::provision_new(&ids, m.node).unwrap();
+    // SAFETY: 只装载本次 smoke 构建的两份串行夹具库。
+    let libs = unsafe { Implementations::load_startup(&m.library_paths(&dir)) }.unwrap();
+    let wire = libs.descriptors().next().unwrap().methods[0].wire;
+    let node = Node::start(&m, libs, &ids).unwrap();
+    let core = &node.core;
+    let port = node.reply_port(2, 4, 32).unwrap();
+    let owner = node.resolve("caller").unwrap();
+    let owner_key = lock(&core.state).key(owner.bits()).unwrap();
+    let require_reclaimed = || {
+        until("精确子已析构后才可复用固定别名", || {
+            !lock(&core.state).aliases.contains_key("guard-child")
+        })
+    };
+    // 原调用已经接纳，暂停在同一原生同步接纳栈内，直到本地 caller 消费原超时。
+    let echo = node.resolve("echo").unwrap();
+    let sender = lock(&core.state).key(echo.bits()).unwrap();
+    let bytes = 4u64.to_le_bytes();
+    let timed = invoke(
+        sender,
+        HostOp::Request(Outbound {
+            destination: owner.bits(),
+            wire,
+            body: Body {
+                representation: Representation::Bytes,
+                bytes: bytes.as_slice().into(),
+            },
+            entry: Entry::Service,
+            timeout_ms: 250,
+            reply: ReplyBudget {
+                representation: Representation::Bytes,
+                ceiling: 8,
+            },
+        }),
+        &mut RNone,
+    );
+    assert_eq!(timed.status, Status::OK);
+    until("原始受保护的同步接纳栈", || {
+        count(owner_key, "deadline-guard-held") == 1
+    });
+    until("原 caller 已消费期限终态", || {
+        count(sender, "completion") == 1 && req(&lock(&core.state), sender).is_none()
+    });
+    release("deadline-guard-held");
+    until(
+        "旧接纳栈过期应为 Timeout，不是管理源 Stopped",
+        || count(owner_key, "deadline-guard-status 10") == 1,
+    );
+    require_reclaimed();
+    // 只覆盖一个待认领 ticket 的额度分支；不挤占实际宿主资源，不改部署预算。
+    REFUSE_CLAIM_SUB.store(true, Ordering::SeqCst);
+    assert_eq!(call(&port, owner, wire, 2), Err(Status::BUSY));
+    require_reclaimed();
+    assert_eq!(count(owner_key, "guard-claimed"), 0);
+    assert_eq!(call(&port, owner, wire, 3), Err(Status::PROTOCOL));
+    require_reclaimed();
+    let pending = send(&port, owner, wire, 1).unwrap();
+    until("成功认领后暂留原请求", || {
+        count(owner_key, "guard-claimed") == 2
+    });
+    let first = node.resolve("guard-child").unwrap();
+    assert_eq!(call(&port, owner, wire, 0), Ok(0));
+    {
+        let s = lock(&core.state);
+        let child = s.key(first.bits()).unwrap();
+        assert_eq!(s.actors[&child].delivery.unwrap().owner, owner_key);
+    }
+    node.stop(owner).unwrap();
+    require_reclaimed();
+    let r = port.recv(WAIT).unwrap();
+    assert_eq!((r.session, read(r)), (pending, Err(Status::STOPPED)));
+    let owner = node.resolve("handoff").unwrap();
+    // 在仅一条回执容量的专用端口排队一份无害成功；Busy 不移交，取走后只重试原回复。
+    let bounded = node.reply_port(2, 1, 8).unwrap();
+    let key = lock(&core.state).key(owner.bits()).unwrap();
+    let blocked = |queued| {
+        let occupy = send(&bounded, owner, wire, 0).unwrap();
+        until("端口已有一份受理正回执", || {
+            count(key, "guard-local-reply") == queued
+        });
+        let confirm = send(&bounded, owner, wire, 2).unwrap();
+        until("原回复尚未进入本机出口", || {
+            count(key, "reply-busy") == queued
+        });
+        let s = lock(&core.state);
+        let a = &s.actors[&s.aliases["guard-child"]];
+        assert_eq!(a.delivery.unwrap().owner, key);
+        (occupy, confirm, a.address.unwrap())
+    };
+    let receive = |id| {
+        let r = bounded.recv(WAIT).unwrap();
+        assert_eq!(r.session, id);
+        read(r)
+    };
+    let (occupy, confirm, undelivered) = blocked(1);
+    node.stop(undelivered).unwrap();
+    require_reclaimed();
+    assert_eq!(receive(occupy), Ok(0));
+    assert_eq!(receive(confirm), Err(Status::PROTOCOL));
+    until("原成功未接纳的 SDK 本地回执", || {
+        count(key, "guard-not-delivered") == 1
+    });
+    assert_eq!(node.resolve("handoff"), Some(owner));
+    let (occupy, confirm, retained) = blocked(2);
+    assert_eq!(receive(occupy), Ok(0));
+    assert_eq!(receive(confirm), Ok(retained.bits()));
+    assert_ne!(first, retained);
+    assert_ne!(undelivered, retained);
+    println!(
+        "child-first after Busy: original caller=Protocol SDK accepted=false child={} same owner={} next delivered={}; owner-first original caller=Stopped",
+        undelivered.bits(),
+        owner.bits(),
+        retained.bits()
+    );
+    node.stop(owner).unwrap();
+    assert_eq!(node.resolve("guard-child"), Some(retained));
+    assert_eq!(call(&port, retained, wire, 19), Ok(19));
+    node.stop(retained).unwrap();
+    require_reclaimed();
+    println!(
+        "reserved Gone refusal -> never claimed; negative -> reclaimed; unrelated positive cannot deliver; Busy retains ownership; creator stop before/after original success -> reclaimed/retained"
+    );
+}
+pub(super) static REFUSE_CLAIM_SUB: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);

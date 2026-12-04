@@ -1,4 +1,6 @@
 //! 玩家流程的独立样例库，不提供内置角色。Echo 由 SDK 自动回复；主动推送是另一个单向业务动作。
+#[cfg(feature = "api-entry")]
+mod keyed_int;
 use ace_example_protocol::{Echo, EchoReply, echo};
 #[cfg(not(feature = "codec_ace"))]
 use ace_fixture_codec::FixedCodec as Selected;
@@ -51,6 +53,8 @@ struct Player {
     ctx: Context,
     mode: Mode,
     demo_attempts: [u8; 2],
+    #[cfg(feature = "api-entry")]
+    keyed_int: Option<keyed_int::KeyedInt>,
 }
 fn log(ctx: &Context, s: &str) {
     ctx.command(HostOp::Log(0, s.into()));
@@ -83,12 +87,61 @@ fn push_frame() -> Result<Vec<u8>, TypedRpcError> {
     .map_err(|_| Status::PROTOCOL)?;
     Ok(out)
 }
+impl Player {
+    fn configured(
+        ctx: Context,
+        cfg: &[u8],
+        #[cfg(feature = "api-entry")] input: Option<ace_server_sdk::StartupInput>,
+    ) -> Result<Self, Status> {
+        let fields: toml::Table =
+            toml::from_str(std::str::from_utf8(cfg).map_err(|_| Status::PROTOCOL)?)
+                .map_err(|_| Status::PROTOCOL)?;
+        let mode = fields
+            .get("mode")
+            .and_then(toml::Value::as_str)
+            .filter(|_| fields.len() == 1)
+            .ok_or(Status::PROTOCOL)?;
+        #[cfg(feature = "api-entry")]
+        if mode == "p2-keyed-int-v1" {
+            return Ok(Self {
+                ctx,
+                mode: Mode::Echo,
+                demo_attempts: [0; 2],
+                keyed_int: Some(keyed_int::KeyedInt::new(input.ok_or(Status::DENIED)?)),
+            });
+        }
+        #[cfg(feature = "pgsql")]
+        if mode == "p2-keyed-int-pg-v1" {
+            return Ok(Self {
+                ctx,
+                mode: Mode::Echo,
+                demo_attempts: [0; 2],
+                keyed_int: Some(keyed_int::KeyedInt::with_pg(input.ok_or(Status::DENIED)?)),
+            });
+        }
+        #[cfg(feature = "api-entry")]
+        if input.is_some() {
+            return Err(Status::DENIED);
+        }
+        let mode = match mode {
+            "echo" => Mode::Echo,
+            "policy" => Mode::Policy,
+            "explicit-policy" => Mode::ExplicitPolicy,
+            _ => return Err(Status::PROTOCOL),
+        };
+        Ok(Self {
+            ctx,
+            mode,
+            demo_attempts: [0; 2],
+            #[cfg(feature = "api-entry")]
+            keyed_int: None,
+        })
+    }
+}
 impl ActorService for Player {
     const DESCRIPTOR: Descriptor = Descriptor::new(
         "example.player",
         env!("CARGO_PKG_VERSION"),
-        &[],
-        &[],
         &[
             Method {
                 client_callable: 1,
@@ -103,28 +156,58 @@ impl ActorService for Player {
             CHECK.descriptor(),
             BIND.descriptor(),
             KICK.descriptor(),
+            #[cfg(feature = "api-entry")]
+            ace_fixture_model::api_entry::READ_METHOD,
+            #[cfg(feature = "api-entry")]
+            ace_fixture_model::api_entry::WRITE_INPUT.descriptor(),
+            #[cfg(feature = "pgsql")]
+            ace_api::pgsql::PG_READ_OUT,
+            #[cfg(feature = "pgsql")]
+            ace_api::pgsql::PG_PUT_OUT,
         ],
     );
     fn create(ctx: Context, cfg: &[u8]) -> Result<Self, Status> {
-        let mode = match cfg {
-            b"echo" => Mode::Echo,
-            b"policy" => Mode::Policy,
-            b"explicit-policy" => Mode::ExplicitPolicy,
-            _ => return Err(Status::PROTOCOL),
-        };
-        Ok(Self {
+        Self::configured(
             ctx,
-            mode,
-            demo_attempts: [0; 2],
-        })
+            cfg,
+            #[cfg(feature = "api-entry")]
+            None,
+        )
+    }
+    #[cfg(feature = "api-entry")]
+    fn create_with_startup_input(
+        ctx: Context,
+        cfg: &[u8],
+        input: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Self, Status> {
+        Self::configured(
+            ctx,
+            cfg,
+            Some(ace_server_sdk::StartupInput::copy_from(input)?),
+        )
+    }
+    #[cfg(feature = "api-entry")]
+    fn running(state: State<Self>) -> Option<Handler> {
+        keyed_int::running(state)
     }
     fn control(&mut self, op: Control<'_>) -> Progress {
         Progress::idle(match op {
-            Control::Prepare | Control::Start => Status::OK,
+            Control::Start(_) => {
+                #[cfg(feature = "api-entry")]
+                if let Some(kv) = &mut self.keyed_int {
+                    kv.starting();
+                }
+                Status::OK
+            }
+            Control::Prepare(_) => Status::OK,
             _ => Status::NOT_READY,
         })
     }
     fn handle(state: State<Self>, msg: Incoming) -> Handler {
+        #[cfg(feature = "api-entry")]
+        if state.with(|s| s.keyed_int.is_some()) {
+            return keyed_int::handle(state, msg);
+        }
         let (ctx, mode) = state.with(|s| (s.ctx.clone(), s.mode));
         let policy = mode != Mode::Echo;
         let source = msg.source();
@@ -279,9 +362,7 @@ impl ActorService for Player {
                     log(&ctx, "hold-callback");
                 }
                 if q.data == b"pending-stop" {
-                    let child = ctx
-                        .create_service("example.player", b"echo", Some("created-player"))?
-                        .await?;
+                    let child = ctx.create_service("created-player")?.await?;
                     // 早于关停夹具的第二阶段结束；全局撤销普通 poll 后不能恢复本任务。
                     let mut timer = ctx.timer(350, 0)?;
                     struct Held(Context);
@@ -354,6 +435,9 @@ impl ActorService for Player {
         })
     }
 }
+#[cfg(feature = "api-entry")]
+ace_server_sdk::export_startup_input_service!(Actor<Player>);
+#[cfg(not(feature = "api-entry"))]
 #[abi_stable::export_root_module]
 fn root() -> ServiceModuleRef {
     ace_server_sdk::export::<Actor<Player>>()

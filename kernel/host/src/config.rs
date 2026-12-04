@@ -1,13 +1,14 @@
 //! 清单装配与运行时预算。读取清单不创建实例、身份目录或监听器。业务配置对宿主始终是不透明文本。
-use crate::loader::{Implementations, LoadError};
+use crate::loader::{Implementations, LoadError, valid_name};
 use ace_server_abi::{
     Status,
-    native::{Entry as MessageEntry, HostOp, SdkLimits},
+    native::{BootstrapEntry, Entry as MessageEntry, HostOp, SdkLimits},
 };
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::consts::{DLL_PREFIX, DLL_SUFFIX},
+    ffi::OsString,
     fmt,
     fs::File,
     io::{self, Read},
@@ -16,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_PRIVATE: usize = 64 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
 /// 静态装配失败；不通过此错误掩盖运行时尚不可用。
 #[derive(Debug)]
@@ -24,7 +26,7 @@ pub enum ConfigError {
     Io(io::Error),
     /// TOML 结构不合法。
     Toml(Box<toml::de::Error>),
-    /// 配置内部的约束或动作顺序不满足。
+    /// 部署配置的静态约束不满足。
     Invalid(&'static str),
     /// 加载的实际实现不满足清单。
     Library(LoadError),
@@ -35,7 +37,7 @@ impl fmt::Display for ConfigError {
             Self::Io(e) => write!(f, "读取清单：{e}"),
             Self::Toml(e) => write!(f, "解析清单：{e}"),
             Self::Invalid(s) => write!(f, "清单无效：{s}"),
-            Self::Library(e) => write!(f, "校验角色：{e}"),
+            Self::Library(e) => write!(f, "校验启动库：{e}"),
         }
     }
 }
@@ -118,11 +120,12 @@ impl Budgets {
     pub fn sdk_limits(&self) -> SdkLimits {
         SdkLimits {
             task_slots: self.task_slots,
+            stream_tasks: 0,
             payload_bytes: self.payload_bytes,
         }
     }
 }
-/// 清单对具体实例授予的特殊入口能力，默认均禁用。角色声明本身不是授权。
+/// 清单对具体实例授予的特殊入口能力，默认均禁用。实现声明本身不是授权。
 #[derive(Default, Deserialize, Debug, Clone, Copy)]
 #[serde(default, deny_unknown_fields)]
 pub struct IngressGrants {
@@ -156,32 +159,55 @@ impl IngressGrants {
         }
     }
 }
-#[derive(Deserialize, Debug)]
+/// 原启动槽选定的端点；库只见槽号，不向宿主传地址。
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StreamDirection {
+    Listen,
+    Dial,
+}
+#[derive(Deserialize, Debug, Clone, Copy)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Entry {
-    pub(crate) implementation: String,
-    pub(crate) alias: String,
-    pub(crate) role: Option<String>,
+pub(crate) struct StreamEndpoint {
+    pub slot: NonZeroU16,
+    pub direction: StreamDirection,
+    pub address: SocketAddr,
+    pub connections: NonZeroU16,
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct ServiceConfig {
+    pub(crate) implementation: Option<String>,
+    pub(crate) alias: Option<String>,
     #[serde(default)]
     pub(crate) grants: IngressGrants,
     #[serde(default)]
-    pub(crate) manage: Vec<String>,
+    pub(crate) streams: Vec<StreamEndpoint>,
     #[serde(default)]
-    pub(crate) prepare_dependencies: Vec<String>,
-    pub(crate) config: String,
+    pub(crate) guard_create_reply: bool,
+    #[serde(flatten)]
+    pub(crate) private: toml::Table,
 }
-#[derive(Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+impl ServiceConfig {
+    pub(crate) fn protected(&self) -> bool {
+        self.grants.player_entry
+            || self.grants.peer_control
+            || self.guard_create_reply
+            || !self.streams.is_empty()
+    }
+    pub(crate) fn config_bytes(&self) -> Result<Vec<u8>, Status> {
+        let c = toml::to_string(&self.private).map_err(|_| Status::PROTOCOL)?;
+        if c.len() > MAX_PRIVATE {
+            return Err(Status::TOO_SMALL);
+        }
+        Ok(c.into_bytes())
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
     Create,
     Prepare,
     Start,
-}
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Action {
-    pub(crate) kind: Kind,
-    pub(crate) alias: String,
 }
 
 /// 受管节点传输的部署边界。规则是授权域，不是活跃成员目录。
@@ -229,6 +255,9 @@ impl Default for ShutdownConfig {
     }
 }
 impl ShutdownConfig {
+    pub(crate) fn aliases(&self) -> impl Iterator<Item = &str> {
+        self.first.iter().chain(&self.last).map(String::as_str)
+    }
     pub(crate) fn rank(&self, alias: &str) -> isize {
         if let Some(i) = self.first.iter().position(|a| a == alias) {
             i as isize - self.first.len() as isize
@@ -240,9 +269,8 @@ impl ShutdownConfig {
         }
     }
 }
-/// 实现文件、实例配置与显式动作的只读快照，不以库名推导业务角色。
+/// 实现发现、一次性入口选择、部署边界和按名读取的服务私有配置。
 #[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     revision: u32,
     /// 部署指定的非零节点号。
@@ -255,14 +283,15 @@ pub struct Manifest {
     #[serde(default)]
     pub(crate) shutdown: ShutdownConfig,
     libraries: Vec<String>,
-    pub(crate) instances: Vec<Entry>,
-    pub(crate) actions: Vec<Action>,
+    bootstrap: String,
+    #[serde(flatten)]
+    pub(crate) services: BTreeMap<String, ServiceConfig>,
 }
 impl Manifest {
     /// 读取并校验有限清单，不加载库或写盘。
     ///
     /// # Errors
-    /// 文件过大、非法字段、重复引用、缺阶段或无效顺序均拒绝。
+    /// 文件过大、非法字段、无效库名、保护配置或预算均拒绝。
     pub fn read(path: &Path) -> Result<Self, ConfigError> {
         let mut raw = Vec::new();
         File::open(path)
@@ -302,7 +331,6 @@ impl Manifest {
             || b.net_idle_ms.get() > ace_transport::MAX_AGE_MS
             || b.workers.get() > 256
             || b.instances.get() > 4096
-            || self.instances.len() > b.instances.get()
             || b.mailbox_entries.get() > 65536
             || b.task_slots.get() > 65536
             || b.control_slots.get() > 65536
@@ -318,10 +346,9 @@ impl Manifest {
         if self.revision != 1
             || self.libraries.is_empty()
             || self.libraries.len() > 128
-            || self.instances.is_empty()
-            || self.actions.len() != self.instances.len() * 3
+            || !self.libraries.contains(&self.bootstrap)
         {
-            return Err(ConfigError::Invalid("版本、库或动作数量不符"));
+            return Err(ConfigError::Invalid("版本、入口或库数量不符"));
         }
         let mut libs = BTreeSet::new();
         for f in &self.libraries {
@@ -336,24 +363,57 @@ impl Manifest {
             }
         }
         if self
-            .instances
-            .iter()
+            .services
+            .values()
             .filter(|e| e.grants.peer_control)
             .count()
             > 1
         {
             return Err(ConfigError::Invalid("同一节点不能授权两个节点控制实例"));
         }
-        let mut stages = BTreeMap::new();
-        for e in &self.instances {
-            if e.alias.is_empty()
-                || e.alias.len() > 128
-                || e.implementation.is_empty()
-                || e.config.len() > 64 * 1024
-                || stages.insert(e.alias.as_str(), None).is_some()
+        for (name, e) in &self.services {
+            if !valid_name(name)
+                || e.alias.as_deref().is_some_and(|a| !valid_alias(a))
+                || e.implementation.as_deref().is_some_and(|k| !valid_name(k))
+                || e.config_bytes().is_err()
             {
-                return Err(ConfigError::Invalid("实例别名、实现或配置无效"));
+                return Err(ConfigError::Invalid("服务名、别名、实现或私有配置无效"));
             }
+        }
+        // 每端点有独立、不可互借的额度，从节点原总账切出；默认清单不切分。
+        let mut listeners = 0;
+        let mut connections = 0;
+        for e in self.services.values() {
+            let mut slots = BTreeSet::new();
+            let mut owner_connections = 0;
+            let mut owner_listeners = 0;
+            for endpoint in &e.streams {
+                let ip = endpoint.address.ip().to_canonical();
+                if !slots.insert(endpoint.slot)
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || (endpoint.direction == StreamDirection::Dial && endpoint.address.port() == 0)
+                {
+                    return Err(ConfigError::Invalid("流端点重复或不是明确的数值端点"));
+                }
+                owner_connections += usize::from(endpoint.connections.get());
+                owner_listeners += usize::from(endpoint.direction == StreamDirection::Listen);
+                if owner_connections >= b.task_slots.get() as usize
+                    || owner_connections + owner_listeners > b.control_slots.get()
+                {
+                    return Err(ConfigError::Invalid("流的驱动/就绪预留超出本实例预算"));
+                }
+            }
+            connections += owner_connections;
+            listeners += owner_listeners;
+        }
+        // 为原 TCP/KCP 各留一槽，配置节点传输再留一槽；不把 player_entry 当成 Gate 角色。
+        let legacy = 2 + usize::from(self.peers.is_some());
+        if connections != 0
+            && (connections + legacy > b.net_connections.get()
+                || listeners + legacy > b.net_listeners.get())
+        {
+            return Err(ConfigError::Invalid("流端点不能占用原传输所需节点余量"));
         }
         let stop = &self.shutdown;
         let mut aliases = BTreeSet::new();
@@ -361,61 +421,20 @@ impl Manifest {
             || stop.cancel_after_ms >= stop.timeout_ms
             || stop.timeout_ms > 60_000
             || stop
-                .first
-                .iter()
-                .chain(&stop.last)
-                .any(|name| !stages.contains_key(name.as_str()) || !aliases.insert(name))
+                .aliases()
+                .any(|name| !valid_alias(name) || !aliases.insert(name))
         {
-            return Err(ConfigError::Invalid("关闭别名重复或不存在，或全局期限无效"));
-        }
-        for e in &self.instances {
-            if e.prepare_dependencies
-                .iter()
-                .any(|a| !stages.contains_key(a.as_str()) || *a == e.alias)
-            {
-                return Err(ConfigError::Invalid("准备依赖未知或引用自身"));
-            }
-        }
-        // 只校验显式依赖，不为操作者重排动作或自动建立服务图。
-        let mut ready = BTreeSet::new();
-        while ready.len() < self.instances.len() {
-            let before = ready.len();
-            for e in &self.instances {
-                if e.prepare_dependencies
-                    .iter()
-                    .all(|n| ready.contains(n.as_str()))
-                {
-                    ready.insert(e.alias.as_str());
-                }
-            }
-            if ready.len() == before {
-                return Err(ConfigError::Invalid("准备依赖成环"));
-            }
-        }
-        for a in &self.actions {
-            let s = stages
-                .get_mut(a.alias.as_str())
-                .ok_or(ConfigError::Invalid("动作引用未知实例"))?;
-            if !matches!(
-                (*s, a.kind),
-                (None, Kind::Create)
-                    | (Some(Kind::Create), Kind::Prepare)
-                    | (Some(Kind::Prepare), Kind::Start)
-            ) {
-                return Err(ConfigError::Invalid(
-                    "动作必须按 create、prepare、start 的实例内顺序",
-                ));
-            }
-            *s = Some(a.kind);
+            return Err(ConfigError::Invalid("关闭别名重复或全局期限无效"));
         }
         Ok(())
     }
-    /// 按配置实例（非角色或库名）取得特殊入口授权，未知 alias 不得推导授权。
-    pub fn ingress_grants(&self, alias: &str) -> Option<IngressGrants> {
-        self.instances
-            .iter()
-            .find(|e| e.alias == alias)
-            .map(|e| e.grants)
+    /// 查询配置名的原槽保护声明；声明不等于建立了实际授权。
+    pub fn ingress_grants(&self, name: &str) -> Option<IngressGrants> {
+        self.services.get(name).map(|e| e.grants)
+    }
+    /// 返回本次配置选择的、按文件基名定位的引导库。
+    pub fn bootstrap_library(&self) -> &str {
+        &self.bootstrap
     }
     /// 将基名映射为所选目录中当前平台的真实动态库文件名。
     pub fn library_paths(&self, dir: &Path) -> Vec<PathBuf> {
@@ -424,57 +443,91 @@ impl Manifest {
             .map(|n| dir.join(format!("{DLL_PREFIX}{n}{DLL_SUFFIX}")))
             .collect()
     }
-    /// 将配置的实例及角色与实际库核对，不把已装载误报为 Running。
+    /// 核对实际已装载入口与显式配置的服务实现，不运行引导。
     ///
     /// # Errors
-    /// 实现、角色或所需 codec/修订不一致时失败。
+    /// 选中库缺少同映像启动入口，或服务表选择的实现未装载时失败。
     pub fn check(&self, registry: &Implementations) -> Result<(), ConfigError> {
-        for name in self.instances.iter().flat_map(|e| &e.manage) {
-            if !registry
-                .descriptors()
-                .any(|d| d.implementation.as_str() == name)
-            {
-                return Err(ConfigError::Invalid("管理范围含未装载实现"));
-            }
+        self.entry(registry)?;
+        if self.services.iter().any(|(name, e)| {
+            registry
+                .descriptor(e.implementation.as_deref().unwrap_or(name))
+                .is_none()
+        }) {
+            return Err(ConfigError::Invalid("选定服务的实现未装载"));
         }
-        let selected = self
-            .instances
-            .iter()
-            .map(|e| (e.implementation.as_str(), e.role.as_deref()))
-            .collect::<Vec<_>>();
-        registry
-            .check_bindings(&selected)
-            .map_err(ConfigError::Library)
+        Ok(())
     }
+    pub(crate) fn entry(
+        &self,
+        registry: &Implementations,
+    ) -> Result<&'static BootstrapEntry, ConfigError> {
+        let file = OsString::from(format!("{DLL_PREFIX}{}{DLL_SUFFIX}", self.bootstrap));
+        registry
+            .bootstrap(&file)
+            .ok_or(ConfigError::Invalid("选定库未提供启动入口"))
+    }
+}
+
+fn valid_alias(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn startup_rejects_start_before_prepare() {
-        let mut m: Manifest = toml::from_str(include_str!("../../../config/server.toml")).unwrap();
-        m.validate().unwrap();
-        m.actions.swap(3, 4);
-        assert!(matches!(m.validate(), Err(ConfigError::Invalid(_))));
-    }
-    #[test]
-    fn manifest_rejects_prepare_cycle_and_aggregate_allocation() {
+    fn manifest_rejects_excessive_aggregate_allocation() {
         let mut m: Manifest =
             toml::from_str(include_str!("../../../tests/fixtures/runtime.toml")).unwrap();
-        m.instances[0].prepare_dependencies.push("caller".into());
-        assert!(m.validate().is_err());
-        m.instances[0].prepare_dependencies.clear();
         m.budgets.instances = NonZeroUsize::new(4096).unwrap();
         m.budgets.mailbox_entries = NonZeroUsize::new(65536).unwrap();
         assert!(m.validate().is_err());
     }
     #[test]
-    fn shutdown_requires_distinct_known_aliases_and_one_bounded_deadline() {
-        let mut m: Manifest = toml::from_str(include_str!("../../../config/server.toml")).unwrap();
-        m.shutdown.first.push("absent".into());
+    fn streams_reserve_distinct_owner_partitions_and_leave_legacy_room() {
+        let mut m: Manifest =
+            toml::from_str(include_str!("../../../tests/fixtures/runtime.toml")).unwrap();
+        let endpoint: StreamEndpoint =
+            toml::from_str("slot=1\ndirection='listen'\naddress='127.0.0.1:0'\nconnections=1")
+                .unwrap();
+        // 两个原槽可以是同实现、同逻辑槽号，但各有独立的一次 bind 与连接额度。
+        m.services.get_mut("echo").unwrap().streams.push(endpoint);
+        m.services
+            .get_mut("handoff")
+            .unwrap()
+            .streams
+            .push(endpoint);
+        m.validate().unwrap();
+        // 只验静态清单：同一个 IPv4 地址两种数值表示不能改变端点规则。
+        use StreamDirection::{Dial, Listen};
+        use std::net::Ipv4Addr;
+        for (ip, direction, port, allowed) in [
+            (Ipv4Addr::LOCALHOST, Listen, 0, true),
+            (Ipv4Addr::UNSPECIFIED, Listen, 0, false),
+            (Ipv4Addr::new(224, 0, 0, 1), Dial, 1, false),
+            (Ipv4Addr::LOCALHOST, Dial, 0, false),
+            (Ipv4Addr::LOCALHOST, Dial, 1, true),
+        ] {
+            for addr in [IpAddr::V4(ip), IpAddr::V6(ip.to_ipv6_mapped())] {
+                m.services.get_mut("echo").unwrap().streams[0] = StreamEndpoint {
+                    address: SocketAddr::new(addr, port),
+                    direction,
+                    ..endpoint
+                };
+                assert_eq!(m.validate().is_ok(), allowed, "{direction:?} {addr}:{port}");
+            }
+        }
+        m.services.get_mut("echo").unwrap().streams[0] = endpoint;
+        m.services.get_mut("echo").unwrap().streams.push(endpoint);
         assert!(m.validate().is_err());
-        m.shutdown.first.pop();
+        m.services.get_mut("echo").unwrap().streams.pop();
+        m.budgets.net_connections = 2.try_into().unwrap();
+        assert!(m.validate().is_err());
+    }
+    #[test]
+    fn shutdown_requires_distinct_aliases_and_one_bounded_deadline() {
+        let mut m: Manifest = toml::from_str(include_str!("../../../config/server.toml")).unwrap();
         m.shutdown.last.push(m.shutdown.first[0].clone());
         assert!(m.validate().is_err());
         m.shutdown.last.pop();

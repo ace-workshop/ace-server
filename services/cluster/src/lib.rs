@@ -6,6 +6,7 @@ use ace_server_sdk::{
     State, Status, bytes_method, native::*,
 };
 use membership::Directory;
+use std::time::{Duration, Instant};
 
 /// 使用指定角色 codec 的完整 SDK Actor（包括异步远端别名查询）。
 /// 只有格式号而没有角色 DTO 实现的类型不能导出：
@@ -20,12 +21,6 @@ impl<C: cluster::ClusterCodec + 'static> ActorService for Directory<C> {
     const DESCRIPTOR: Descriptor = Descriptor::new(
         "cluster",
         env!("CARGO_PKG_VERSION"),
-        &[Role::new(
-            ace_role_cluster::ROLE,
-            ace_role_cluster::REVISION,
-            C::ID,
-        )],
-        &[],
         &[
             Method {
                 peer_control: PeerAccess::Bootstrap,
@@ -68,6 +63,7 @@ impl<C: cluster::ClusterCodec + 'static> ActorService for Directory<C> {
     }
     fn handle(state: State<Self>, msg: Incoming) -> Handler {
         let source = msg.source();
+        let deadline = msg.deadline();
         let method = RpcMethod::call(cluster::resolve::<C>(), Both);
         msg.handle(method, move |q| async move {
             let (ctx, node, remote) =
@@ -86,11 +82,14 @@ impl<C: cluster::ClusterCodec + 'static> ActorService for Directory<C> {
                     return Err(Status::PROTOCOL.into());
                 } // 远端只查询接收节点，不代理下一跳。
                 let remote = remote.ok_or(Status::UNREACHABLE)?;
-                ctx.call(
+                let until = deadline
+                    .ok_or(Status::PROTOCOL)?
+                    .min(Instant::now() + Duration::from_millis(state.with(|s| s.resolve_ms())));
+                ctx.call_until(
                     RpcMethod::call(cluster::resolve::<C>(), Both),
                     remote,
                     (*q).clone(),
-                    state.with(|s| s.resolve_ms()),
+                    until,
                     1024,
                 )?
                 .await?

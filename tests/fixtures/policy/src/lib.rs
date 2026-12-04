@@ -98,11 +98,18 @@ impl Service for Policy {
     const DESCRIPTOR: Descriptor = Descriptor::new(
         "test.policy",
         env!("CARGO_PKG_VERSION"),
-        &[],
-        &[],
         &[PLAYER, PEER, echo::ECHO],
     );
     fn create(context: Context, config: &[u8]) -> Result<Self, Status> {
+        let mut fields: toml::Table =
+            toml::from_str(std::str::from_utf8(config).map_err(|_| Status::PROTOCOL)?)
+                .map_err(|_| Status::PROTOCOL)?;
+        let mode = match fields.remove("mode") {
+            Some(toml::Value::String(mode)) if fields.is_empty() => mode,
+            None if fields.is_empty() => String::new(),
+            _ => return Err(Status::PROTOCOL),
+        };
+        let config = mode.as_bytes();
         match config {
             b"reject" => Err(Status::DENIED),
             b"panic-create" => panic!("夹具：create panic"),
@@ -148,7 +155,7 @@ impl Service for Policy {
             return net.control(&self.context, event);
         }
         let status = match event {
-            Control::Prepare if matches!(self.listener, Listener::Needed) => {
+            Control::Prepare(_) if matches!(self.listener, Listener::Needed) => {
                 let r = self
                     .context
                     .command(HostOp::NetListen(Transport::Tcp, "127.0.0.1:0".into()));
@@ -179,8 +186,8 @@ impl Service for Policy {
                 Listener::Waiting(_) => Status::PENDING,
                 _ => Status::PROTOCOL,
             },
-            Control::Prepare => Status::OK,
-            Control::Start => {
+            Control::Prepare(_) => Status::OK,
+            Control::Start(_) => {
                 self.work = Some(Work {
                     context: self.context.clone(),
                     first: true,
@@ -248,8 +255,5 @@ extern "C" fn fixture_table() -> &'static ServiceApi {
 }
 #[abi_stable::export_root_module]
 fn root() -> ServiceModuleRef {
-    ServiceModule {
-        ace_service_v1: fixture_table,
-    }
-    .leak_into_prefix()
+    ServiceModule::service(fixture_table()).leak_into_prefix()
 }

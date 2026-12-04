@@ -10,7 +10,7 @@ use std::{
 #[derive(Default)]
 struct Notices {
     cursor: usize,
-    last: [u64; 8],
+    last: [u64; 9],
     refused: HashSet<u64>,
     // 首错不再重投；只有这一次投递实际剩下的成功体需要留到 Cancel 后。
     faulted_reply: Option<Payload>,
@@ -33,6 +33,7 @@ impl Notices {
     }
 }
 enum Notice {
+    StreamReady(ResourceHandle),
     Network(network::Delivery),
     Peer(peer::Delivery),
     Completion {
@@ -53,6 +54,7 @@ impl Notice {
             | Self::ResourceGone(token, _)
             | Self::ReplyWritable(token) => token,
             Self::Timer(h) => h.id,
+            Self::StreamReady(h) => h.id,
             Self::Network(ref e) => e.id(),
             Self::Peer(ref e) => e.id(),
         }
@@ -62,6 +64,7 @@ impl Notice {
         let mut empty = RNone;
         let mut endpoint = String::new();
         let (e, slot) = match self {
+            Self::StreamReady(h) => (Event::StreamReady(*h), &mut empty),
             Self::Peer(n) => (Event::Peer(n.event(&mut endpoint)), &mut empty),
             Self::Network(n) => (Event::Network(n.event(&mut endpoint)), &mut empty),
             Self::CreateReady(t, s) => (Event::CreateReady(*t, *s), &mut empty),
@@ -110,7 +113,21 @@ impl Notice {
         phase: Phase,
         notices: &mut Notices,
     ) -> Status {
-        let status = self.offer(i, phase); // 不持宿主锁。
+        // 给实际就绪/终结通知的首条 Info 留额度，不依赖插件文本或具体角色。
+        let priority = match &self {
+            Self::Network(network::Delivery::Listen(_, _, Ok(_))) if phase.action().is_some() => {
+                Some(logging::NoticeLog::ListenReady)
+            }
+            Self::Network(network::Delivery::Closed(..)) | Self::ResourceGone(..) => {
+                Some(logging::NoticeLog::Closing)
+            }
+            _ => None,
+        };
+        let status = if let Some(kind) = priority {
+            logging::notice(key, kind, || self.offer(i, phase))
+        } else {
+            self.offer(i, phase)
+        }; // 不持宿主锁。
         let mut s = lock(&c.state);
         let status = s.settle(key, &mut self, status);
         if status == Status::FAULTED {
@@ -127,6 +144,7 @@ impl Notice {
                     || a.subs.contains_key(id)
                     || a.timers.contains_key(id)
                     || s.net.has_notice(*id)
+                    || s.net.streams.has_notice(*id)
                     || s.peers.has_notice(*id)
             });
             notices.refused.insert(self.id());
@@ -173,7 +191,7 @@ impl State {
             }
         }
     }
-    fn due(&mut self, key: u64, now: Instant) {
+    pub(super) fn due(&mut self, key: u64, now: Instant) {
         if self
             .actors
             .get(&key)
@@ -195,19 +213,34 @@ impl State {
             })
             .collect::<Vec<_>>();
         for t in ids {
-            let p = &self.pending[&t];
-            if matches!(p.caller, Caller::Port { .. }) {
-                if p.write != WriteInterest::None {
-                    let p = self.pending.get_mut(&t).expect("本锁内的 token");
-                    p.stage = Stage::Expired;
-                    p.write.notify();
-                    self.actors[&key].signal.notify_one();
-                } else {
-                    self.pending.remove(&t);
-                }
+            self.expire_call(t);
+        }
+    }
+    fn expire_call(&mut self, token: u64) {
+        let Some(p) = self
+            .pending
+            .get(&token)
+            .filter(|p| matches!(p.stage, Stage::Open))
+        else {
+            return;
+        };
+        let write = p.write;
+        if let Caller::Port { key, .. } = p.caller
+            && (write != WriteInterest::None
+                || !self.ports.get(&key).is_some_and(port::Port::is_peer))
+        {
+            // 保留本机 ReplyPort 的到期规则及已等 Writable 的释放通知。
+            self.cancel_delivery(token);
+            if write != WriteInterest::None {
+                let p = self.pending.get_mut(&token).expect("本锁内的 token");
+                p.stage = Stage::Expired;
+                p.write.notify();
+                self.actors[&p.callee].signal.notify_one();
             } else {
-                self.finish_error(t, Status::TIMEOUT)
+                self.pending.remove(&token);
             }
+        } else {
+            self.finish_error(token, Status::TIMEOUT);
         }
     }
     fn next_deadline(&self, key: u64, notices: &Notices) -> Option<Instant> {
@@ -313,6 +346,15 @@ impl State {
                         return Some(Notice::ReplyWritable(t));
                     }
                 }
+                8 if ordinary => {
+                    if let Some(h) =
+                        self.net
+                            .streams
+                            .notice(key, &mut notices.last[class], &notices.refused)
+                    {
+                        return Some(Notice::StreamReady(h));
+                    }
+                }
                 7 => {
                     if let Some(p) =
                         self.peers
@@ -346,6 +388,7 @@ impl State {
         let accepted = status == Status::OK;
         let a = self.actors.get_mut(&key).expect("driver 记录");
         match n {
+            Notice::StreamReady(h) => self.net.streams.settle(*h, accepted),
             Notice::Peer(e) => return self.settle_peer(e, accepted),
             Notice::Network(e) => {
                 if accepted
@@ -422,13 +465,44 @@ impl State {
         status
     }
 }
+// 当前 driver 的同步入站栈；不在普通 Poll、单向消息或其它节点/线程保留任何绑定。
+#[derive(Clone, Copy)]
+struct InboundRequest {
+    core: usize,
+    key: u64,
+    token: u64,
+    deadline: Instant,
+}
+thread_local! {static INBOUND:std::cell::Cell<Option<InboundRequest>>=const{std::cell::Cell::new(None)};}
+struct InboundScope(Option<InboundRequest>);
+impl InboundScope {
+    fn enter(core: &Core, key: u64, token: u64, deadline: Instant) -> Self {
+        Self(INBOUND.replace(Some(InboundRequest {
+            core: std::ptr::from_ref(core).addr(),
+            key,
+            token,
+            deadline,
+        })))
+    }
+}
+impl Drop for InboundScope {
+    fn drop(&mut self) {
+        INBOUND.set(self.0)
+    }
+}
+pub(super) fn delivery(core: &Core, key: u64) -> Option<(u64, Instant)> {
+    INBOUND
+        .get()
+        .filter(|r| r.core == std::ptr::from_ref(core).addr() && r.key == key)
+        .map(|r| (r.token, r.deadline))
+}
 async fn create(c: &Core, key: u64) -> Result<Instance, Status> {
     let identity = c.identity.clone();
     let address = tokio::task::spawn_blocking(move || lock(&identity).issue())
         .await
         .map_err(|_| Status::FAULTED)?
         .map_err(|_| Status::NOT_READY)?;
-    let (name, grants, wake, config) = {
+    let (name, grants, wake, config, startup_input, stream_tasks) = {
         let mut s = lock(&c.state);
         if s.closing {
             return Err(Status::STOPPED);
@@ -443,25 +517,43 @@ async fn create(c: &Core, key: u64) -> Result<Instance, Status> {
             a.spec.grants,
             a.wake,
             std::mem::take(&mut a.spec.config),
+            a.spec.startup_input.take(),
+            a.spec
+                .streams
+                .iter()
+                .map(|e| u32::from(e.connections.get()))
+                .sum(),
         );
         s.addresses.insert(address.bits(), key);
         data
     };
-    c.registry.create(
-        name,
-        CreateArgs {
-            host: &HOST,
-            context: key,
-            wake_token: NonZeroU64::new(wake).ok_or(Status::PROTOCOL)?,
-            limits: c.b.sdk_limits(),
-            address: address.bits(),
-            node: c.node,
-            boot: c.boot,
-            advertised: RStr::from_str(&c.advertised),
-            config: config.as_slice().into(),
+    let args = CreateArgs {
+        host: &HOST,
+        context: key,
+        wake_token: NonZeroU64::new(wake).ok_or(Status::PROTOCOL)?,
+        limits: SdkLimits {
+            stream_tasks,
+            ..c.b.sdk_limits()
         },
-        grants,
-    )
+        address: address.bits(),
+        node: c.node,
+        boot: c.boot,
+        advertised: RStr::from_str(&c.advertised),
+        config: config.as_slice().into(),
+    };
+    if let Some(input) = startup_input {
+        let result = c
+            .registry
+            .create_with_startup_input(name, args, grants, &input);
+        #[cfg(test)]
+        super::tests::trace(key, "startup-input-construction-returned");
+        drop(input);
+        #[cfg(test)]
+        super::tests::trace(key, "startup-input-original-released");
+        result
+    } else {
+        c.registry.create(name, args, grants)
+    }
 }
 fn lifecycle_result(s: &mut State, key: u64, phase: Phase, p: Progress) {
     if s.phase(key).is_ok_and(|p| p.ending().is_some()) {
@@ -475,6 +567,12 @@ fn lifecycle_result(s: &mut State, key: u64, phase: Phase, p: Progress) {
     }
     if p.status != Status::OK {
         s.stop(key, p.status);
+        return;
+    }
+    if phase == Phase::Starting
+        && let Err(e) = s.net.startup_listeners_ready(key)
+    {
+        s.stop(key, e);
         return;
     }
     s.actor_mut(key).expect("driver 仍持有记录").life_ready = false;
@@ -513,6 +611,7 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
         let (phase, goal, closing) = {
             let mut s = lock(&c.state);
             s.due(key, Instant::now());
+            s.actors.get_mut(&key).expect("driver 记录").stream_ops_left = c.b.polls_per_turn.get();
             (
                 *s.actors[&key].phase.borrow(),
                 s.actors[&key].goal,
@@ -549,31 +648,69 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
                     Err(e) => s.stop(key, e),
                 }
             }
-            Phase::Created if matches!(goal, Some(Kind::Prepare | Kind::Start)) => {
+            Phase::Created | Phase::Prepared
+                if matches!(
+                    (phase, goal),
+                    (Phase::Created, Some(Kind::Prepare | Kind::Start))
+                        | (Phase::Prepared, Some(Kind::Start))
+                ) =>
+            {
+                let next = if phase == Phase::Created {
+                    Phase::Preparing
+                } else {
+                    Phase::Starting
+                };
+                let targets = {
+                    let mut s = lock(&c.state);
+                    if s.closing || s.phase(key) != Ok(phase) {
+                        continue;
+                    }
+                    let targets = match s.startup_targets(key) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            s.stop(key, e);
+                            continue;
+                        }
+                    };
+                    s.change(key, next);
+                    targets
+                };
+                let targets: Vec<_> = targets
+                    .iter()
+                    .map(|(alias, address, running)| StartupTarget {
+                        alias: alias.as_str().into(),
+                        address: address.bits(),
+                        running: *running,
+                    })
+                    .collect();
+                let targets = StartupTargets::new(&targets);
+                #[cfg(test)]
+                super::tests::trace(
+                    key,
+                    if next == Phase::Preparing {
+                        "abi-prepare"
+                    } else {
+                        "abi-start"
+                    },
+                );
+                let p = instance.as_mut().expect("已创建").control(
+                    if next == Phase::Preparing {
+                        Control::Prepare(targets)
+                    } else {
+                        Control::Start(targets)
+                    },
+                    &mut RNone,
+                );
                 let mut s = lock(&c.state);
-                if s.closing || s.phase(key) != Ok(phase) {
-                    continue;
+                s.due(key, Instant::now());
+                if !s.closing
+                    && next == Phase::Starting
+                    && s.phase(key) == Ok(next)
+                    && p.status == Status::PENDING
+                {
+                    c.activate_listeners(&mut s, key);
                 }
-                s.change(key, Phase::Preparing);
-                drop(s);
-                let p = instance
-                    .as_mut()
-                    .expect("已创建")
-                    .control(Control::Prepare, &mut RNone);
-                lifecycle_result(&mut lock(&c.state), key, Phase::Preparing, p);
-            }
-            Phase::Prepared if goal == Some(Kind::Start) => {
-                let mut s = lock(&c.state);
-                if s.closing || s.phase(key) != Ok(phase) {
-                    continue;
-                }
-                s.change(key, Phase::Starting);
-                drop(s);
-                let p = instance
-                    .as_mut()
-                    .expect("已创建")
-                    .control(Control::Start, &mut RNone);
-                lifecycle_result(&mut lock(&c.state), key, Phase::Starting, p);
+                lifecycle_result(&mut s, key, next, p);
             }
             Phase::Running | Phase::Preparing | Phase::Starting => {
                 let i = instance.as_mut().expect("已创建");
@@ -656,28 +793,49 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
                     if !s.closing && held.as_ref().is_some_and(|m| capacity || m.token != 0) {
                         let mut m = held.take().expect("已有信封");
                         let token = m.token;
-                        if token != 0
-                            && (!s
-                                .pending
+                        let request = if token == 0 {
+                            Ok(None)
+                        } else {
+                            s.pending
                                 .get(&token)
-                                .is_some_and(|p| matches!(p.stage, Stage::Open))
-                                || !capacity)
-                        {
-                            if !capacity {
-                                s.finish_error(token, Status::BUSY)
+                                .filter(|p| p.callee == key && matches!(p.stage, Stage::Open))
+                                .ok_or(Status::NOT_FOUND)
+                                .and_then(|p| {
+                                    let ms = rpc::remaining_ms(p.deadline, Instant::now())
+                                        .ok_or(Status::TIMEOUT)?;
+                                    if capacity {
+                                        Ok(Some((p.deadline, ms)))
+                                    } else {
+                                        Err(Status::BUSY)
+                                    }
+                                })
+                        };
+                        let request = match request {
+                            Ok(request) => request,
+                            Err(e) => {
+                                if e == Status::TIMEOUT {
+                                    s.expire_call(token);
+                                } else if e == Status::BUSY {
+                                    s.finish_error(token, e);
+                                }
+                                s.actors.get_mut(&key).expect("driver 记录").queued -= 1;
+                                drop(s);
+                                drop(m);
+                                continue;
                             }
-                            s.actors.get_mut(&key).expect("driver 记录").queued -= 1;
-                            drop(s);
-                            drop(m);
-                            continue;
-                        }
+                        };
+                        let guard_request = s.actors[&key].spec.guard_create_reply;
                         m.payload
                             .lend(&mut s.actors.get_mut(&key).expect("driver 记录").charges);
                         drop(s);
                         // 准入已核对未挂账且槽唯一；此处只挂本次既有 LocalOwned 凭据，绝不发号。
                         m.payload.attach().unwrap_or_else(|_| std::process::abort());
                         let representation = m.payload.body().representation;
-                        let mut r = i.message(
+                        let scope = request
+                            .filter(|_| guard_request)
+                            .map(|(at, _)| InboundScope::enter(&c, key, token, at));
+                        let mut expired_before_callback = false;
+                        let mut r = i.message_with_timeout(
                             Message {
                                 source: m.source,
                                 reply_token: token,
@@ -689,13 +847,21 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
                                         representation,
                                         bytes: m.payload.bytes.as_ref().into(),
                                     },
-                                    timeout_ms: m.timeout,
+                                    timeout_ms: request.map_or(0, |(_, ms)| ms.get()),
                                     reply: m.reply,
                                     entry: m.entry,
                                 },
                             },
                             &mut m.payload.local,
+                            || {
+                                let ms = request.map_or(Some(0), |(at, _)| {
+                                    rpc::remaining_ms(at, Instant::now()).map(NonZeroU64::get)
+                                });
+                                expired_before_callback = ms.is_none();
+                                ms
+                            },
                         );
+                        drop(scope);
                         let mut s = lock(&c.state);
                         if r != Status::OK
                             && r != Status::FAULTED
@@ -714,7 +880,9 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
                             held = Some(m);
                         } else {
                             s.actors.get_mut(&key).expect("driver 记录").queued -= 1;
-                            if r != Status::OK && token != 0 {
+                            if expired_before_callback {
+                                s.expire_call(token);
+                            } else if r != Status::OK && token != 0 {
                                 s.finish_error(
                                     token,
                                     if r == Status::FAULTED {
@@ -753,6 +921,8 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
         }
     };
     // ② 等待本代所有 socket 所有者结束；Closed 保留在预先占用的槽。
+    let sockets = lock(&c.state).net.streams.revoke(key);
+    drop(sockets); // 拨号 Future 和 socket 均只由本 driver 非阻塞推进，没有另一个需等待的流任务。
     c.stop_network(key).await;
     c.stop_peers(key).await;
     if let Some(i) = &mut instance {
@@ -823,6 +993,8 @@ pub(super) async fn run(c: Arc<Core>, key: u64) {
         // charges 是已经交到 SDK 的字节凭据；服务状态也可持有至 destroy。
         // ChargeReleased 在 Ending 仍可用，不在此替实际持有者提前归还。
         a.subs.clear();
+        let endpoints = std::mem::take(&mut a.spec.streams);
+        s.net.streams.release(&endpoints);
         s.net.discard(key);
         s.discard_peers(key);
         removed

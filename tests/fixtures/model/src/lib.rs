@@ -279,4 +279,6 @@ mod tests {
         );
     }
 }
+#[cfg(feature = "api-entry")]
+pub mod api_entry;
 pub mod runtime;

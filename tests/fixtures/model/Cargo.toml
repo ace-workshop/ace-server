@@ -11,8 +11,13 @@ workspace = true
 [features]
 default = ["codec_ace"]
 codec_ace = ["ace-codec/ace", "ace-fixture-codec/sample_ace", "ace-role-cluster/codec_ace"]
+api-entry = ["codec_ace", "dep:ace-api", "dep:ace-serialize", "dep:ace-serialize-derive"]
+http1 = ["api-entry", "ace-api/http1"]
+mac-mtls = ["http1", "ace-api/mac-mtls"]
+mac-mtls-replacement = ["mac-mtls"]
 
 [dependencies]
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 ace-net-proto.workspace = true
 ace-role-cluster = { path = "../../../services/cluster/protocol", default-features = false }
 ace-server-sdk.workspace = true
@@ -22,5 +27,7 @@ abi_stable.workspace = true
 ace-fixture-interface.workspace = true
 ace-server-local.workspace = true
 
-[dev-dependencies]
+ace-api = { path = "../../../services/api", optional = true }
+ace-serialize = { workspace = true, optional = true }
+ace-serialize-derive = { workspace = true, optional = true }
 sha2 = "0.10.9"
